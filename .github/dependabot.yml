@@ -55,3 +55,13 @@ updates:
     groups:
       github-actions:
         patterns: ["*"]
+
+  # The pinned Rust toolchain (rust-toolchain.toml). A bump PR is where a new
+  # clippy's findings surface deliberately instead of breaking unrelated PRs (#115).
+  - package-ecosystem: "rust-toolchain"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "chore"
+      include: "scope"
