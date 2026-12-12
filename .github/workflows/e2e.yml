@@ -56,7 +56,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # Installs exactly what rust-toolchain.toml pins (components included).
-      - run: rustup toolchain install
+      - run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@v2
       - name: Build the CLI (debug)
         run: cargo build --bin bugsee-cli

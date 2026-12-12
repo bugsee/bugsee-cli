@@ -31,7 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # Installs exactly what rust-toolchain.toml pins (components included).
-      - run: rustup toolchain install
+      - run: rustup toolchain install --no-self-update
       - run: cargo fmt --all -- --check
 
   clippy:
@@ -40,7 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # Installs exactly what rust-toolchain.toml pins (components included).
-      - run: rustup toolchain install
+      - run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
 
@@ -61,7 +61,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # Installs exactly what rust-toolchain.toml pins (components included).
-      - run: rustup toolchain install
+      - run: rustup toolchain install --no-self-update
       # Targets are not in rust-toolchain.toml (only this job needs one).
       - run: rustup target add aarch64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
@@ -143,7 +143,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # Installs exactly what rust-toolchain.toml pins (components included).
-      - run: rustup toolchain install
+      - run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@v2
       # One test at a time, so a failure names the test that caused it and a slow runner is not
       # also running the other update tests; it does not change the helper's single delete attempt.
@@ -166,7 +166,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # Installs exactly what rust-toolchain.toml pins (components included).
-      - run: rustup toolchain install
+      - run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-targets
       # No `cargo test --doc` step: `bugsee-cli` is a binary-only crate
