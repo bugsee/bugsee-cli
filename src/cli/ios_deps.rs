@@ -499,7 +499,9 @@ pub fn parse_package_resolved(path: &Path) -> Vec<DepEntry> {
             .pointer("/location")
             .and_then(|s| s.as_str())
             .or_else(|| pin.pointer("/repositoryURL").and_then(|s| s.as_str()))
-            .map(|s| s.to_string());
+            // Package.resolved can carry `https://<token>@host/...`
+            // for private packages; never ship credentials.
+            .and_then(sanitize_dep_url);
 
         out.push(DepEntry {
             id: make_dep_id("library", "", &name),
@@ -514,6 +516,87 @@ pub fn parse_package_resolved(path: &Path) -> Vec<DepEntry> {
         });
     }
     out
+}
+
+/// Strip anything secret from a dependency source URL before it is put
+/// on the wire (`dependencies.json` is stored and shown by the backend).
+///
+/// Drops userinfo (`user:token@`), query (`?token=`) and fragment
+/// (`#frag`); keeps scheme, host, port and path, so the OSV `SwiftURL`
+/// lookup (which keys on host + path) is unaffected.
+///
+/// - `scheme://[userinfo@]host[:port]/path` -> `scheme://host[:port]/path`
+///   (`ssh://git@host/org/repo` loses its `git@` too).
+/// - scp-style `[user@]host:org/repo` -> `ssh://host/org/repo`: the same
+///   normalised shape as the `ssh://` form, and no `user@` is emitted.
+/// - Local paths (`/abs`, `./rel`, `file:///abs`) are kept, minus any
+///   query/fragment.
+/// - Malformed input never leaks: everything up to the last `@` in the
+///   authority-ish head and everything after `?`/`#` is removed. Returns
+///   `None` only when nothing is left (so the entry simply has no `url`).
+pub(crate) fn sanitize_dep_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let end = raw.find(['#', '?']).unwrap_or(raw.len());
+    let s = &raw[..end];
+
+    let out = if let Some((scheme, rest)) = s.split_once("://") {
+        let valid_scheme = scheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        let head_end = rest.find('/').unwrap_or(rest.len());
+        let (authority, path) = rest.split_at(head_end);
+        // A `:` followed by a non-numeric "port" means the authority is
+        // really `user:pass` whose password contained a raw `/`: treat as
+        // malformed and cut through the last `@` anywhere in the rest.
+        let malformed = authority.rsplit_once(':').is_some_and(|(_, port)| {
+            !authority.contains('@') && !port.chars().all(|c| c.is_ascii_digit())
+        });
+        if !valid_scheme {
+            strip_through_last_at(s).to_string()
+        } else if malformed {
+            let tail = strip_through_last_at(rest);
+            if tail.len() == rest.len() {
+                return None;
+            }
+            format!("{scheme}://{tail}")
+        } else {
+            let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            format!("{scheme}://{host}{path}")
+        }
+    } else {
+        let head_end = s.find('/').unwrap_or(s.len());
+        let head = &s[..head_end];
+        // `C:\repo` / `C:/repo`: a Windows drive path, not scp-style.
+        let b = s.as_bytes();
+        let drive = b.len() >= 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && b.get(2).is_none_or(|c| matches!(c, b'\\' | b'/'));
+        let head_nouser = head.rsplit_once('@').map_or(head, |(_, h)| h);
+        if drive {
+            s.to_string()
+        } else if let Some((host, first)) = head_nouser.split_once(':') {
+            let rest = &s[head_end..];
+            let path = if first.is_empty() {
+                rest.to_string()
+            } else {
+                format!("/{first}{rest}")
+            };
+            format!("ssh://{host}{path}")
+        } else {
+            // Local path or a bare `token@host/x`: userinfo stripped.
+            format!("{head_nouser}{}", &s[head_end..])
+        }
+    };
+    (!out.is_empty()).then_some(out)
+}
+
+fn strip_through_last_at(s: &str) -> &str {
+    s.rsplit_once('@').map_or(s, |(_, t)| t)
 }
 
 // ─── Cartfile.resolved parser ───────────────────────────────────────
@@ -928,6 +1011,132 @@ pub fn dispatch(cmd: IosDepsCommand) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    // ─── sanitize_dep_url ───────────────────────────────────────────
+
+    fn san(s: &str) -> Option<String> {
+        sanitize_dep_url(s)
+    }
+
+    #[test]
+    fn sanitize_strips_userinfo_query_fragment() {
+        let want = Some("https://github.com/org/repo.git".to_string());
+        assert_eq!(san("https://user:tok3n@github.com/org/repo.git"), want);
+        assert_eq!(san("https://tok3n@github.com/org/repo.git"), want);
+        assert_eq!(san("https://github.com/org/repo.git?token=abc"), want);
+        assert_eq!(san("https://github.com/org/repo.git#frag"), want);
+        assert_eq!(san("https://u:p@github.com/org/repo.git?a=b#c"), want);
+        assert_eq!(san("  https://github.com/org/repo.git \n"), want);
+    }
+
+    #[test]
+    fn sanitize_keeps_clean_urls_and_port() {
+        assert_eq!(
+            san("https://github.com/Alamofire/Alamofire.git"),
+            Some("https://github.com/Alamofire/Alamofire.git".into())
+        );
+        assert_eq!(
+            san("https://u:p@git.corp.example:8443/a/b"),
+            Some("https://git.corp.example:8443/a/b".into())
+        );
+        assert_eq!(san("https://github.com"), Some("https://github.com".into()));
+    }
+
+    #[test]
+    fn sanitize_ssh_and_scp_normalise_to_ssh_without_user() {
+        let want = Some("ssh://github.com/org/repo.git".to_string());
+        assert_eq!(san("ssh://git@github.com/org/repo.git"), want);
+        assert_eq!(san("git@github.com:org/repo.git"), want);
+        assert_eq!(san("github.com:org/repo.git"), want);
+        assert_eq!(san("user:pw@github.com:org/repo.git"), want);
+        assert_eq!(
+            san("git@host.example:/abs/repo.git"),
+            Some("ssh://host.example/abs/repo.git".into())
+        );
+        assert_eq!(
+            san("ssh://git@host:2222/org/repo"),
+            Some("ssh://host:2222/org/repo".into())
+        );
+    }
+
+    #[test]
+    fn sanitize_local_paths() {
+        assert_eq!(san("/Users/me/pkg"), Some("/Users/me/pkg".into()));
+        assert_eq!(san("./pkg?x=1#y"), Some("./pkg".into()));
+        assert_eq!(
+            san("file:///Users/me/pkg"),
+            Some("file:///Users/me/pkg".into())
+        );
+        assert_eq!(san("C:\\repo\\pkg"), Some("C:\\repo\\pkg".into()));
+        assert_eq!(san("C:/repo"), Some("C:/repo".into()));
+        assert_eq!(san("C:"), Some("C:".into()));
+    }
+
+    #[test]
+    fn sanitize_malformed_never_leaks() {
+        // no scheme, no scp: userinfo stripped
+        assert_eq!(san("tok3n@host/org/repo"), Some("host/org/repo".into()));
+        // invalid scheme: everything through the last '@' dropped
+        assert_eq!(san("1ht!tp://tok3n@host/x"), Some("host/x".into()));
+        // password containing a raw '/': authority looks like user:pass
+        assert_eq!(
+            san("https://user:pa/ss@host/org/repo"),
+            Some("https://host/org/repo".into())
+        );
+        // ... and with no '@' to anchor on, omit the url entirely
+        assert_eq!(san("https://user:pa/ss"), None);
+        assert_eq!(san(""), None);
+        assert_eq!(san("   "), None);
+        assert_eq!(san("?token=abc"), None);
+        assert_eq!(san("#frag"), None);
+        for out in [
+            san("https://user:SECRET@h/x?k=SECRET#SECRET"),
+            san("SECRET@h:o/r"),
+            san("1ht!tp://SECRET@h/x"),
+            san("https://u:SE/CRET@h/x"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            assert!(!out.contains("SECRET"), "{out}");
+        }
+    }
+
+    #[test]
+    fn package_resolved_url_is_sanitised() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("Package.resolved");
+        std::fs::write(
+            &p,
+            r#"{"version":2,"pins":[
+              {"identity":"a","location":"https://user:tok@github.com/o/a.git?t=1#f","state":{"version":"1.0.0"}},
+              {"identity":"b","location":"git@github.com:o/b.git","state":{"version":"1.0.0"}}]}"#,
+        )
+        .unwrap();
+        let entries = parse_package_resolved(&p);
+        let by: std::collections::HashMap<_, _> =
+            entries.iter().map(|e| (e.name.as_str(), e)).collect();
+        assert_eq!(by["a"].url.as_deref(), Some("https://github.com/o/a.git"));
+        assert_eq!(by["b"].url.as_deref(), Some("ssh://github.com/o/b.git"));
+    }
+
+    #[test]
+    fn package_resolved_v1_repository_url_is_sanitised() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("Package.resolved");
+        std::fs::write(
+            &p,
+            r#"{"version":1,"object":{"pins":[
+              {"package":"a","repositoryURL":"https://tok@github.com/o/a.git","state":{"version":"1.0.0"}}]}}"#,
+        )
+        .unwrap();
+        let entries = parse_package_resolved(&p);
+        assert_eq!(
+            entries[0].url.as_deref(),
+            Some("https://github.com/o/a.git")
+        );
+    }
+
     use super::*;
     use std::io::Write;
     use tempfile::TempDir;

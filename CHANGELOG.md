@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+- **`ios-deps` no longer sends credentials embedded in a Swift package URL ([#113]).** The
+  `url` of an SPM dependency (`Package.resolved` `location` / `repositoryURL`) was copied
+  verbatim into `dependencies.json`, so a private-package pin such as
+  `https://<token>@host/org/repo.git` reached the backend. It is now stripped of userinfo, query
+  and fragment (scheme, host, port and path are kept, so OSV `SwiftURL` lookups are unaffected).
+  scp-style `git@host:org/repo` is normalised to `ssh://host/org/repo` (no `user@` emitted);
+  malformed values are stripped through the last `@` and before `?`/`#`, or the `url` is omitted
+  when nothing safe remains.
+
 ## [0.9.0] - 2026-11-04
 
 ### Added
@@ -51,6 +61,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 [#100]: https://github.com/bugsee/bugsee-cli/pull/100
 [#102]: https://github.com/bugsee/bugsee-cli/pull/102
 [#103]: https://github.com/bugsee/bugsee-cli/pull/103
+[#113]: https://github.com/bugsee/bugsee-cli/issues/113
 
 ## [0.8.2] - 2026-10-30
 
