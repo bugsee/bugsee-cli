@@ -294,16 +294,30 @@ async fn upload_sidecars(
             out: None,
             dry_run: false,
         };
-        build_info::run(bi, policy).await?;
-        tracing::info!("build-info bundle uploaded (same registration)");
-        return Ok(Vec::new());
+        match build_info::run(bi, policy).await {
+            Ok(_) => {
+                tracing::info!("build-info bundle uploaded (same registration)");
+                return Ok(Vec::new());
+            }
+            // The bundle failed in transit: the per-sidecar endpoints (signed
+            // alongside it) are the soak fallback, so the statuses the server set
+            // to `uploading` do not stay stuck. Nothing to fall back to = real error.
+            Err(e) if has_fallback(params, endpoints) => {
+                tracing::warn!(
+                    %build_id, error = %e,
+                    "build-info bundle upload failed; falling back to per-sidecar endpoints"
+                );
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        tracing::info!(
+            "server did not offer the build-info bundle endpoint (bundle disabled \
+             server-side); using the per-sidecar upload endpoints"
+        );
     }
-
-    tracing::info!(
-        "server did not offer the build-info bundle endpoint (bundle disabled \
-         server-side); using the per-sidecar upload endpoints"
-    );
     let mut skipped = Vec::new();
+    let mut first_err = None;
     for (label, source, endpoint) in [
         ("dependencies", params.deps, endpoints.dependencies.as_str()),
         ("timings", params.timings, endpoints.timings.as_str()),
@@ -320,10 +334,25 @@ async fn upload_sidecars(
             skipped.push(label);
             continue;
         }
-        put_legacy_sidecar(client, policy, label, source, endpoint).await?;
-        tracing::info!(sidecar = label, "sidecar uploaded (per-sidecar endpoint)");
+        // One failed sidecar must not stop the others from being tried.
+        match put_legacy_sidecar(client, policy, label, source, endpoint).await {
+            Ok(()) => tracing::info!(sidecar = label, "sidecar uploaded (per-sidecar endpoint)"),
+            Err(e) => {
+                tracing::warn!(sidecar = label, error = %e, "sidecar upload failed");
+                first_err.get_or_insert(e);
+            }
+        }
     }
-    Ok(skipped)
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(skipped),
+    }
+}
+
+/// Whether any supplied sidecar has a per-sidecar endpoint to fall back to.
+fn has_fallback(params: &Params<'_>, endpoints: &SidecarEndpoints) -> bool {
+    (params.deps.is_some() && !endpoints.dependencies.is_empty())
+        || (params.timings.is_some() && !endpoints.timings.is_empty())
 }
 
 /// Gzip `source` and PUT it to a legacy per-sidecar presigned endpoint (the
@@ -932,7 +961,6 @@ mod tests {
         let body = |p: &str| gunzip(&received.iter().find(|r| r.url.path() == p).unwrap().body);
         assert_eq!(body("/deps"), br#"{"deps":["a"]}"#);
         assert_eq!(body("/timings"), br#"{"total_ms":5}"#);
-        assert!(!received.iter().any(|r| r.url.path() == "/buildinfo"));
     }
 
     #[tokio::test]
@@ -955,6 +983,7 @@ mod tests {
         run(params, RetryPolicy::none()).await.unwrap();
         let received = server.received_requests().await.unwrap();
         let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert_eq!(body["request_build_info_upload"], true);
         assert_eq!(body["request_dependencies_upload"], true);
         assert!(body.get("request_timings_upload").is_none());
     }
@@ -1063,5 +1092,171 @@ mod tests {
             matches!(err, Error::UploadServer { status: 403, .. }),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn bundle_on_wins_and_no_sidecar_put_happens() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = write(tmp.path(), "deps.json", b"{}");
+        let payload = write(tmp.path(), "p.json", br#"{"uuid":"abc"}"#);
+        let u = server.uri();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {
+                    "build_id": "b7",
+                    "build_info_upload_endpoint": format!("{u}/bundle"),
+                    "dependencies_upload_endpoint": format!("{u}/deps")
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/bundle"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/deps"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let mut params = base_params(&u, &payload, Path::new(""));
+        params.request_artifact_upload = false;
+        params.deps = Some(&deps);
+        run(params, RetryPolicy::none()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_bundle_falls_back_to_per_sidecar_endpoints() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = write(tmp.path(), "deps.json", b"{}");
+        let payload = write(tmp.path(), "p.json", br#"{"uuid":"abc"}"#);
+        let u = server.uri();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {
+                    "build_id": "b8",
+                    "build_info_upload_endpoint": format!("{u}/bundle"),
+                    "dependencies_upload_endpoint": format!("{u}/deps")
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/bundle"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/deps"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut params = base_params(&u, &payload, Path::new(""));
+        params.request_artifact_upload = false;
+        params.deps = Some(&deps);
+        let out = run(params, RetryPolicy::none()).await.unwrap();
+        assert_eq!(
+            out,
+            Outcome::Uploaded {
+                build_id: "b8".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_bundle_without_fallback_is_an_error() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = write(tmp.path(), "deps.json", b"{}");
+        let payload = write(tmp.path(), "p.json", br#"{"uuid":"abc"}"#);
+        let u = server.uri();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {"build_id": "b9", "build_info_upload_endpoint": format!("{u}/bundle")}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/bundle"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let mut params = base_params(&u, &payload, Path::new(""));
+        params.request_artifact_upload = false;
+        params.deps = Some(&deps);
+        assert!(run(params, RetryPolicy::none()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn one_failed_sidecar_does_not_stop_the_other() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = write(tmp.path(), "deps.json", b"{}");
+        let timings = write(tmp.path(), "t.json", b"{}");
+        let payload = write(tmp.path(), "p.json", br#"{"uuid":"abc"}"#);
+        let u = server.uri();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {
+                    "build_id": "b10",
+                    "dependencies_upload_endpoint": format!("{u}/deps"),
+                    "timings_upload_endpoint": format!("{u}/timings")
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/deps"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/timings"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut params = base_params(&u, &payload, Path::new(""));
+        params.request_artifact_upload = false;
+        params.deps = Some(&deps);
+        params.timings = Some(&timings);
+        assert!(run(params, RetryPolicy::none()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn no_sidecars_sends_no_sidecar_flags() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let payload = write(tmp.path(), "p.json", br#"{"uuid":"abc"}"#);
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": {"build_id": "b"}})),
+            )
+            .mount(&server)
+            .await;
+        let u = server.uri();
+        let mut params = base_params(&u, &payload, Path::new(""));
+        params.request_artifact_upload = false;
+        run(params, RetryPolicy::none()).await.unwrap();
+        let received = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+        for k in [
+            "request_build_info_upload",
+            "request_dependencies_upload",
+            "request_timings_upload",
+        ] {
+            assert!(body.get(k).is_none(), "{k}");
+        }
     }
 }

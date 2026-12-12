@@ -926,7 +926,7 @@ fn build_registration_payload(
     // Dependencies. The agent sets `dependencies_summary` +
     // `request_dependencies_upload` when a blob was produced. The build-info
     // bundle (Phase D) carries the deps as a ZIP entry, so
-    // `request_build_info_upload` (injected by `build_info::run`) is the
+    // `request_build_info_upload` (injected by `build::build_metadata`) is the
     // actual transport — but we keep `request_dependencies_upload` set too so
     // the legacy per-blob path stays available for non-flagged orgs during the
     // soak, exactly as the agent does.
