@@ -527,9 +527,11 @@ pub fn parse_package_resolved(path: &Path) -> Vec<DepEntry> {
 ///
 /// Deliberately conservative: userinfo is everything before the LAST `@`
 /// in the whole string (before any `?`/`#` cut), so a token containing
-/// `/`, `?` or `#` cannot leak its head. The cost is that a legitimate
-/// `@` later in a path or query loses the text before it, which is
-/// acceptable for a value that is only a lookup key.
+/// `/`, `?` or `#` cannot leak its head. The cost: a legitimate `@` later
+/// in a path replaces the host with whatever follows it
+/// (`https://h/x@github.com/o/r` -> `https://github.com/o/r`), which is
+/// acceptable for a value that is only a lookup key and vanishingly rare
+/// in real SPM pins.
 ///
 /// - `scheme://[userinfo@]host[:port]/path` -> `scheme://host[:port]/path`
 ///   (`ssh://git@host/org/repo` loses its `git@` too).
@@ -627,10 +629,15 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
             .to_string();
         // `git "<url>"` / `binary "<url>"` put the URL in the name slot;
         // it must not carry credentials or a query into `name`/`id`.
-        if name.contains("://") || name.contains('@') {
-            match sanitize_dep_url(&name) {
-                Some(clean) => name = clean,
-                None => continue,
+        if name.contains("://") || name.contains(['@', '?', '#']) {
+            name = match sanitize_dep_url(&name) {
+                Some(clean) => clean,
+                // Ambiguous: keep the dependency, but only the text before
+                // the first `@`/`?`/`#` (a secret can only follow it).
+                None => name[..name.find(['@', '?', '#']).unwrap_or(name.len())].to_string(),
+            };
+            if name.is_empty() {
+                continue;
             }
         }
         let version = captures.get(3).map(|m| m.as_str().to_string());
@@ -1143,13 +1150,16 @@ mod tests {
         let p = dir.path().join("Cartfile.resolved");
         std::fs::write(
             &p,
-            "git \"user:tok@host:org/scp.git\" \"3.0\"\ngit \"https://user:tok@host/org/repo.git?t=1\" \"1.0\"\nbinary \"https://tok@host/x.json\" \"2.0\"\n",
+            "git \"https://h/x#a@b\" \"4.0\"\ngit \"host:org/r.git?private_token=SECRET\" \"5.0\"\ngit \"user:tok@host:org/scp.git\" \"3.0\"\ngit \"https://user:tok@host/org/repo.git?t=1\" \"1.0\"\nbinary \"https://tok@host/x.json\" \"2.0\"\n",
         )
         .unwrap();
         let e = parse_cartfile_resolved(&p);
-        assert_eq!(e[0].name, "ssh://host/org/scp.git");
-        assert_eq!(e[1].name, "https://host/org/repo.git");
-        assert_eq!(e[2].name, "https://host/x.json");
+        // ambiguous '@' after '#': entry kept, truncated before the '#'
+        assert_eq!(e[0].name, "https://h/x");
+        assert_eq!(e[1].name, "ssh://host/org/r.git");
+        assert_eq!(e[2].name, "ssh://host/org/scp.git");
+        assert_eq!(e[3].name, "https://host/org/repo.git");
+        assert_eq!(e[4].name, "https://host/x.json");
         assert!(e.iter().all(|d| !d.id.contains("tok")));
     }
 

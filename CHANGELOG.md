@@ -15,7 +15,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   scp-style `git@host:org/repo` is normalised to `ssh://host/org/repo` (no `user@` emitted);
   userinfo is everything before the last `@` (so a token containing `/`, `?` or `#` cannot leak
   its head), and a `url` with nothing safe left, or with an `@` after a `?`/`#` (ambiguous), is omitted. A Cartfile `git "<url>"` /
-  `binary "<url>"` line, whose URL becomes the dependency `name`/`id`, is sanitised the same way.
+  `binary "<url>"` line, whose URL becomes the dependency `name`/`id`, is sanitised the same way (so an scp-style Cartfile name changes, e.g. to `ssh://host/org/repo.git`, and shows as a new dependency id once).
 
 ## [0.9.0] - 2026-11-04
 
