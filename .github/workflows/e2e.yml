@@ -55,7 +55,8 @@ jobs:
             py: python
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      # Installs exactly what rust-toolchain.toml pins (components included).
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Build the CLI (debug)
         run: cargo build --bin bugsee-cli

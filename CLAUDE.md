@@ -15,8 +15,9 @@ HTTP / compression / retry / presigned-handshake logic — the Android Gradle
 plugin (Kotlin), and the iOS SDK + fastlane `BugseeAgent`s (Python).
 
 Binary crate, no library target. Edition 2021, MSRV 1.89 (declared in
-`Cargo.toml`'s `rust-version`). `rust-toolchain.toml` selects `stable`, NOT the
-MSRV — and CI builds `stable` too, so nothing in CI catches MSRV drift. A
+`Cargo.toml`'s `rust-version`). `rust-toolchain.toml` pins an exact stable version (so new lints cannot
+break CI unprompted, #115; bump it deliberately, fixing clippy in the same PR), NOT
+the MSRV — and CI builds that pinned version, so nothing in CI catches MSRV drift. A
 dependency bump can silently raise the real floor; check with `cargo +<ver>
 check --all-targets` and update `rust-version` in the same change.
 

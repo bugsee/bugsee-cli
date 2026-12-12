@@ -1,3 +1,8 @@
 [toolchain]
-channel = "stable"
+# Pinned so a new stable's lints/rustc warnings cannot turn CI red without a
+# change in this repo (bugsee/bugsee-cli#115). Bump deliberately: change this,
+# fix whatever the new clippy reports, in one PR. rustup (local and every CI
+# job, via the repo's toolchain file) installs exactly this version.
+channel = "1.100.0"
+profile = "minimal"
 components = ["rustfmt", "clippy"]
