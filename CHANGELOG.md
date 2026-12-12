@@ -14,7 +14,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and fragment (scheme, host, port and path are kept, so OSV `SwiftURL` lookups are unaffected).
   scp-style `git@host:org/repo` is normalised to `ssh://host/org/repo` (no `user@` emitted);
   userinfo is everything before the last `@` (so a token containing `/`, `?` or `#` cannot leak
-  its head), and a `url` with nothing safe left is omitted. A Cartfile `git "<url>"` /
+  its head), and a `url` with nothing safe left, or with an `@` after a `?`/`#` (ambiguous), is omitted. A Cartfile `git "<url>"` /
   `binary "<url>"` line, whose URL becomes the dependency `name`/`id`, is sanitised the same way.
 
 ## [0.9.0] - 2026-11-04

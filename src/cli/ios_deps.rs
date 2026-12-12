@@ -551,7 +551,14 @@ pub(crate) fn sanitize_dep_url(raw: &str) -> Option<String> {
         }
         _ => (None, raw),
     };
-    // Userinfo first (over the whole string), then query/fragment.
+    // Userinfo first (over the whole string), then query/fragment. An `@`
+    // after the first `?`/`#` is ambiguous (secret-bearing userinfo or an
+    // `@` inside the query): drop the url rather than guess.
+    if let (Some(q), Some(at)) = (rest.find(['#', '?']), rest.rfind('@')) {
+        if q < at {
+            return None;
+        }
+    }
     let rest = rest.rsplit_once('@').map_or(rest, |(_, t)| t);
     let rest = &rest[..rest.find(['#', '?']).unwrap_or(rest.len())];
 
@@ -620,7 +627,7 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
             .to_string();
         // `git "<url>"` / `binary "<url>"` put the URL in the name slot;
         // it must not carry credentials or a query into `name`/`id`.
-        if name.contains("://") {
+        if name.contains("://") || name.contains('@') {
             match sanitize_dep_url(&name) {
                 Some(clean) => name = clean,
                 None => continue,
@@ -1105,9 +1112,6 @@ mod tests {
             "https://u:SE/CRET@h/x",
             "https://us/ER@h/x",
             "https://user/name:SECRET@h/x",
-            "https://SE?CRET@h/x",
-            "https://user:12?SECRET@h/x",
-            "https://user:SE#CRET@h/x",
             "user:SE/CRET@h:o/r",
             "ssh://git:SE/CRET@h/o/r",
             "C:/SECRET@h/x",
@@ -1117,6 +1121,17 @@ mod tests {
             for frag in ["SECRET", "CRET", "ER@", "user:", "SE/", "SE?", "SE#", "12?"] {
                 assert!(!out.contains(frag), "{raw} -> {out} leaks {frag}");
             }
+        }
+        // `@` after a `?`/`#`: ambiguous, so the url is omitted.
+        for raw in [
+            "https://host/x?email=a@b.com&token=SECRET",
+            "https://host/x#a@b&token=SECRET",
+            "ftp://h/x?SEC@RET",
+            "https://SE?CRET@h/x",
+            "https://user:12?SECRET@h/x",
+            "https://user:SE#CRET@h/x",
+        ] {
+            assert_eq!(san(raw), None, "{raw}");
         }
         assert_eq!(san("https://user:SE/CRET@h/x"), Some("https://h/x".into()));
         assert_eq!(san("user:SE/CRET@h:o/r"), Some("ssh://h/o/r".into()));
@@ -1128,13 +1143,14 @@ mod tests {
         let p = dir.path().join("Cartfile.resolved");
         std::fs::write(
             &p,
-            "git \"https://user:tok@host/org/repo.git?t=1\" \"1.0\"\nbinary \"https://tok@host/x.json\" \"2.0\"\n",
+            "git \"user:tok@host:org/scp.git\" \"3.0\"\ngit \"https://user:tok@host/org/repo.git?t=1\" \"1.0\"\nbinary \"https://tok@host/x.json\" \"2.0\"\n",
         )
         .unwrap();
         let e = parse_cartfile_resolved(&p);
-        assert_eq!(e[0].name, "https://host/org/repo.git");
-        assert_eq!(e[1].name, "https://host/x.json");
-        assert!(!e[0].id.contains("tok") && !e[1].id.contains("tok"));
+        assert_eq!(e[0].name, "ssh://host/org/scp.git");
+        assert_eq!(e[1].name, "https://host/org/repo.git");
+        assert_eq!(e[2].name, "https://host/x.json");
+        assert!(e.iter().all(|d| !d.id.contains("tok")));
     }
 
     #[test]
