@@ -351,7 +351,7 @@ async fn upload_sidecars(
     } else {
         tracing::info!(
             "server did not offer the build-info bundle endpoint (bundle disabled \
-             server-side); using the per-sidecar upload endpoints"
+             server-side); trying the per-sidecar upload endpoints"
         );
     }
     let mut failures = Vec::new();

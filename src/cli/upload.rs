@@ -73,8 +73,8 @@ pub enum UploadCommand {
     /// second POST): in the build-info bundle when the server offers it,
     /// otherwise as gzipped per-sidecar uploads (also if the bundle upload
     /// fails, provided the server signed an endpoint for every sidecar). A
-    /// sidecar that still does not upload never fails a registered build: is reported with a warning (the build is still
-    /// registered, the build id is printed and the exit code is unchanged).
+    /// sidecar that still does not upload is reported with a warning but never
+    /// fails a registered build (the build id is printed, the exit code is 0).
     Build {
         /// Registration metadata JSON — the POST body for
         /// `/v2/apps/<token>/builds`. The CLI injects `request_artifact_upload`

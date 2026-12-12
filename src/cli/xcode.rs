@@ -18,8 +18,8 @@
 //!   4. read its `Info.plist` for bundle id / version / build,
 //!   5. resolve VCS + machine + Xcode metadata via the reusable resolvers,
 //!   6. collect iOS dependencies via `ios_deps::collect`,
-//!   7. register the build + upload the build-info bundle via
-//!      `build_info::run` (self-contained mode),
+//!   7. register the build + upload the build-info sidecars via
+//!      `build::run` (bundle, or per-sidecar uploads when the bundle is off),
 //!   8. discover + upload dSYMs via `debug_files::run_dsym_upload`.
 //!
 //! The behaviour mirrors `run_size_analysis_flow` in the iOS agent
@@ -927,9 +927,9 @@ fn build_registration_payload(
     // `request_dependencies_upload` when a blob was produced. The build-info
     // bundle (Phase D) carries the deps as a ZIP entry, so
     // `request_build_info_upload` (injected by `build::build_metadata`) is the
-    // actual transport — but we keep `request_dependencies_upload` set too so
-    // the per-blob path stays available for when the server-wide bundle kill switch is off, during the
-    // soak, exactly as the agent does.
+    // actual transport. `build::build_metadata` also requests the per-blob upload
+    // for every sidecar present, so the per-blob path covers a server whose
+    // bundle kill switch is off; this insert keeps the flag explicit.
     if let Some(summary) = deps_summary_value {
         payload.insert("request_dependencies_upload".into(), Value::Bool(true));
         payload.insert("dependencies_summary".into(), summary);
@@ -3852,6 +3852,7 @@ mod tests {
         let v = serde_json::to_value(&report).unwrap();
         assert_eq!(v["artifact_uploaded"], json!(true));
         assert_eq!(v["size_check"], json!("skip"));
+        assert_eq!(v["sidecar_failures"], json!([]));
         assert!(v.get("size_check_fail_line").is_none());
     }
 
@@ -4283,6 +4284,9 @@ mod tests {
             .unwrap();
         assert!(report.build_registered, "the build IS registered");
         assert_eq!(report.sidecar_failures, vec!["dependencies"]);
+        let v = serde_json::to_value(&report).unwrap();
+        assert_eq!(v["sidecar_failures"], json!(["dependencies"]));
+        assert_eq!(v["build_registered"], json!(true));
     }
 
     /// The happy path: with a decodable log and no opt-out, `report.timings` is
