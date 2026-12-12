@@ -69,13 +69,16 @@ pub enum UploadCommand {
     /// to /v2/apps/<token>/builds, then upload the normalized upload ZIP
     /// (artefact STORED + optional zstd mapping) — single-PUT, or via the
     /// chunked protocol with --chunked (for large artefacts). When
-    /// --deps/--timings are given AND the org's build-info flag signs the
-    /// endpoint, the build-info bundle ships from the same registration (no
-    /// second POST).
+    /// --deps/--timings are given, they ship from the same registration (no
+    /// second POST): in the build-info bundle when the server offers it,
+    /// otherwise (or if the bundle upload fails) as gzipped per-sidecar
+    /// uploads. A sidecar the server offers no endpoint for is reported with a
+    /// warning; the build is still registered and the exit code unchanged.
     Build {
         /// Registration metadata JSON — the POST body for
         /// `/v2/apps/<token>/builds`. The CLI injects `request_artifact_upload`
-        /// (and `request_build_info_upload` when sidecars are present).
+        /// (and `request_build_info_upload` plus `request_dependencies_upload` /
+        /// `request_timings_upload` for the sidecars that are present).
         #[arg(long)]
         payload_json: PathBuf,
 
@@ -93,11 +96,13 @@ pub enum UploadCommand {
         #[arg(long)]
         mapping: Option<PathBuf>,
 
-        /// Optional dependencies.json sidecar (build-info bundle component).
+        /// Optional dependencies.json sidecar (build-info bundle component, or a
+        /// per-sidecar upload when the server does not offer the bundle).
         #[arg(long)]
         deps: Option<PathBuf>,
 
-        /// Optional timings.json sidecar (build-info bundle component).
+        /// Optional timings.json sidecar (build-info bundle component, or a
+        /// per-sidecar upload when the server does not offer the bundle).
         #[arg(long)]
         timings: Option<PathBuf>,
 

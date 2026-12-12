@@ -349,10 +349,11 @@ async fn upload_sidecars(
     }
 }
 
-/// Whether any supplied sidecar has a per-sidecar endpoint to fall back to.
+/// Whether EVERY supplied sidecar has a per-sidecar endpoint to fall back to (a partial
+/// fallback would swallow the bundle error while still losing a sidecar).
 fn has_fallback(params: &Params<'_>, endpoints: &SidecarEndpoints) -> bool {
-    (params.deps.is_some() && !endpoints.dependencies.is_empty())
-        || (params.timings.is_some() && !endpoints.timings.is_empty())
+    (params.deps.is_none() || !endpoints.dependencies.is_empty())
+        && (params.timings.is_none() || !endpoints.timings.is_empty())
 }
 
 /// Gzip `source` and PUT it to a legacy per-sidecar presigned endpoint (the
@@ -379,7 +380,11 @@ async fn put_legacy_sidecar(
         Ok(())
     })
     .await
-    .map_err(|e| Error::UploadTransport(format!("gzip {label} sidecar: {e}")))??;
+    .map_err(|e| match e.try_into_panic() {
+        // Re-raise so `main` classifies the panic by phase (a request already went out).
+        Ok(payload) => std::panic::resume_unwind(payload),
+        Err(e) => Error::UploadTransport(format!("gzip {label} sidecar: {e}")),
+    })??;
     let what = format!("{label} sidecar PUT");
     let resp = http::put_file(
         client,
@@ -1193,7 +1198,101 @@ mod tests {
         let mut params = base_params(&u, &payload, Path::new(""));
         params.request_artifact_upload = false;
         params.deps = Some(&deps);
-        assert!(run(params, RetryPolicy::none()).await.is_err());
+        let err = run(params, RetryPolicy::none()).await.unwrap_err();
+        assert!(
+            matches!(err, Error::UploadServer { status: 500, .. }),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_fallback_keeps_the_bundle_error() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = write(tmp.path(), "deps.json", b"{}");
+        let timings = write(tmp.path(), "t.json", b"{}");
+        let payload = write(tmp.path(), "p.json", br#"{"uuid":"abc"}"#);
+        let u = server.uri();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {
+                    "build_id": "b11",
+                    "build_info_upload_endpoint": format!("{u}/bundle"),
+                    "dependencies_upload_endpoint": format!("{u}/deps")
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/bundle"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let mut params = base_params(&u, &payload, Path::new(""));
+        params.request_artifact_upload = false;
+        params.deps = Some(&deps);
+        params.timings = Some(&timings);
+        // timings has no fallback endpoint -> the bundle failure must surface.
+        let err = run(params, RetryPolicy::none()).await.unwrap_err();
+        assert!(
+            matches!(err, Error::UploadServer { status: 500, .. }),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_bundle_off_maps_each_sidecar_to_its_endpoint() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let artifact = write(tmp.path(), "app.aab", b"PK\x03\x04 aab");
+        let deps = write(tmp.path(), "deps.json", b"DEPS");
+        let timings = write(tmp.path(), "t.json", b"TIMINGS");
+        let payload = write(tmp.path(), "p.json", br#"{"uuid":"abc"}"#);
+        let u = server.uri();
+        Mock::given(method("GET"))
+            .and(path("/v2/apps/TKN/builds/chunk-options"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": { "chunk_size": 1048576, "max_chunks": 100 }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/apps/TKN/builds/chunks/check"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true, "result": { "missing": [], "upload_urls": {} }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/apps/TKN/builds/chunked"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {
+                    "build_id": "b12",
+                    "dependencies_upload_endpoint": format!("{u}/deps"),
+                    "timings_upload_endpoint": format!("{u}/timings")
+                }
+            })))
+            .mount(&server)
+            .await;
+        for p in ["/deps", "/timings"] {
+            Mock::given(method("PUT"))
+                .and(path(p))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let mut params = base_params(&u, &payload, &artifact);
+        params.chunked = true;
+        params.deps = Some(&deps);
+        params.timings = Some(&timings);
+        run(params, RetryPolicy::none()).await.unwrap();
+        let received = server.received_requests().await.unwrap();
+        let body = |p: &str| gunzip(&received.iter().find(|r| r.url.path() == p).unwrap().body);
+        assert_eq!(body("/deps"), b"DEPS");
+        assert_eq!(body("/timings"), b"TIMINGS");
     }
 
     #[tokio::test]
@@ -1230,7 +1329,11 @@ mod tests {
         params.request_artifact_upload = false;
         params.deps = Some(&deps);
         params.timings = Some(&timings);
-        assert!(run(params, RetryPolicy::none()).await.is_err());
+        let err = run(params, RetryPolicy::none()).await.unwrap_err();
+        assert!(
+            matches!(err, Error::UploadServer { status: 403, .. }),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
