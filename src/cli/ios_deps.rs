@@ -495,13 +495,17 @@ pub fn parse_package_resolved(path: &Path) -> Vec<DepEntry> {
         // field, so a missing URL silently excludes the package
         // from the vuln scan. Dedup pref prioritises url-bearing
         // entries over url-less ones (see merge_dep_entries).
-        let url = pin
+        let raw_url = pin
             .pointer("/location")
             .and_then(|s| s.as_str())
-            .or_else(|| pin.pointer("/repositoryURL").and_then(|s| s.as_str()))
-            // Package.resolved can carry `https://<token>@host/...`
-            // for private packages; never ship credentials.
-            .and_then(sanitize_dep_url);
+            .or_else(|| pin.pointer("/repositoryURL").and_then(|s| s.as_str()));
+        // Package.resolved can carry `https://<token>@host/...` for private
+        // packages; never ship credentials.
+        let url = raw_url.and_then(sanitize_dep_url);
+        if url.is_none() && raw_url.is_some_and(|u| !u.trim().is_empty()) {
+            // Name only: the raw value may hold a secret.
+            tracing::warn!(dependency = %name, "ios-deps: omitting url that could not be safely sanitised");
+        }
 
         out.push(DepEntry {
             id: make_dep_id("library", "", &name),
@@ -630,12 +634,16 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
             .to_string();
         // `git "<url>"` / `binary "<url>"` put the URL in the name slot;
         // it must not carry credentials or a query into `name`/`id`.
-        if name.contains("://") || name.contains(['@', '?', '#']) {
+        if name.contains(['@', '?', '#', ':']) {
             // An unsanitisable (ambiguous/empty) value is dropped whole:
             // any truncation could still carry part of a secret.
             match sanitize_dep_url(&name) {
                 Some(clean) => name = clean,
-                None => continue,
+                None => {
+                    // Not the raw line: it may hold a secret.
+                    tracing::warn!("ios-deps: dropping a Cartfile entry whose url could not be safely sanitised");
+                    continue;
+                }
             }
         }
         let version = captures.get(3).map(|m| m.as_str().to_string());
@@ -1148,7 +1156,7 @@ mod tests {
         let p = dir.path().join("Cartfile.resolved");
         std::fs::write(
             &p,
-            "git \"https://h/x#a@b\" \"4.0\"\ngit \"https://user:SECRET@\" \"6.0\"\ngit \"https://user:SE#CRET@h/x\" \"6.0\"\ngit \"https://user:12?SECRET@h/x\" \"6.0\"\ngit \"SE?CRET@h:o/r\" \"6.0\"\ngit \"host:org/r.git?private_token=SECRET\" \"5.0\"\ngit \"user:tok@host:org/scp.git\" \"3.0\"\ngit \"https://user:tok@host/org/repo.git?t=1\" \"1.0\"\nbinary \"https://tok@host/x.json\" \"2.0\"\n",
+            "git \"github.com:org/q.git\" \"7.0\"\ngit \"github.com:org/q.git?token=x\" \"7.0\"\ngit \"https://h/x#a@b\" \"4.0\"\ngit \"https://user:SECRET@\" \"6.0\"\ngit \"https://user:SE#CRET@h/x\" \"6.0\"\ngit \"https://user:12?SECRET@h/x\" \"6.0\"\ngit \"SE?CRET@h:o/r\" \"6.0\"\ngit \"host:org/r.git?private_token=SECRET\" \"5.0\"\ngit \"user:tok@host:org/scp.git\" \"3.0\"\ngit \"https://user:tok@host/org/repo.git?t=1\" \"1.0\"\nbinary \"https://tok@host/x.json\" \"2.0\"\n",
         )
         .unwrap();
         let e = parse_cartfile_resolved(&p);
@@ -1157,6 +1165,8 @@ mod tests {
         assert_eq!(
             names,
             [
+                "ssh://github.com/org/q.git",
+                "ssh://github.com/org/q.git",
                 "ssh://host/org/r.git",
                 "ssh://host/org/scp.git",
                 "https://host/org/repo.git",

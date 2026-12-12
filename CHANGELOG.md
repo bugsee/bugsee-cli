@@ -16,7 +16,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   userinfo is everything before the last `@` (so a token containing `/`, `?` or `#` cannot leak
   its head), and a `url` with nothing safe left, or with an `@` after a `?`/`#` (ambiguous), is
   omitted. A Cartfile `git "<url>"` / `binary "<url>"` line, whose URL becomes the dependency
-  `name`/`id`, is sanitised the same way when it contains `://`, `@`, `?` or `#` (an unsanitisable
+  `name`/`id`, is sanitised the same way when it contains `:`, `@`, `?` or `#` (an unsanitisable
   value drops that entry rather than risk a partial secret; a `user@host:org/repo` name becomes
   `ssh://host/org/repo` and shows as a new dependency id once).
 
