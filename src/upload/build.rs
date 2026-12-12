@@ -450,8 +450,9 @@ async fn put_legacy_sidecar(
 }
 
 /// Build the registration metadata body: the producer's JSON plus the
-/// `request_*_upload` flags the CLI owns (it is uploading an artefact, and a
-/// build-info bundle when sidecars are present). Shared by both transports.
+/// `request_*_upload` flags the CLI owns (whether it is uploading an artefact;
+/// and, per sidecar present, the build-info bundle plus the per-sidecar
+/// dependencies/timings uploads). Shared by both transports.
 async fn build_metadata(params: &Params<'_>, want_build_info: bool) -> Result<Map<String, Value>> {
     let raw = tokio::fs::read(params.payload_json).await?;
     let mut body: Map<String, Value> = serde_json::from_slice(&raw).map_err(|e| {
@@ -1202,7 +1203,14 @@ mod tests {
         let mut params = base_params(&u, &payload, Path::new(""));
         params.request_artifact_upload = false;
         params.deps = Some(&deps);
-        run(params, RetryPolicy::none()).await.unwrap();
+        let out = run(params, RetryPolicy::none()).await.unwrap();
+        assert_eq!(
+            out,
+            Outcome::Uploaded {
+                build_id: "b7".into(),
+                sidecar_failures: vec![]
+            }
+        );
     }
 
     #[tokio::test]
