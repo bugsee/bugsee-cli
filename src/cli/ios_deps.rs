@@ -539,7 +539,8 @@ pub fn parse_package_resolved(path: &Path) -> Vec<DepEntry> {
 ///   normalised shape as the `ssh://` form, and no `user@` is emitted.
 /// - Local paths (`/abs`, `./rel`, `file:///abs`, `C:\x`) are kept, minus
 ///   any query/fragment.
-/// - Returns `None` only when nothing is left (the entry has no `url`).
+/// - Returns `None` when nothing is left, or when an `@` follows the first
+///   `?`/`#` (ambiguous: userinfo vs query), so the entry has no `url`.
 pub(crate) fn sanitize_dep_url(raw: &str) -> Option<String> {
     let raw = raw.trim();
     let (scheme, rest) = match raw.split_once("://") {
@@ -630,14 +631,11 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
         // `git "<url>"` / `binary "<url>"` put the URL in the name slot;
         // it must not carry credentials or a query into `name`/`id`.
         if name.contains("://") || name.contains(['@', '?', '#']) {
-            name = match sanitize_dep_url(&name) {
-                Some(clean) => clean,
-                // Ambiguous: keep the dependency, but only the text before
-                // the first `@`/`?`/`#` (a secret can only follow it).
-                None => name[..name.find(['@', '?', '#']).unwrap_or(name.len())].to_string(),
-            };
-            if name.is_empty() {
-                continue;
+            // An unsanitisable (ambiguous/empty) value is dropped whole:
+            // any truncation could still carry part of a secret.
+            match sanitize_dep_url(&name) {
+                Some(clean) => name = clean,
+                None => continue,
             }
         }
         let version = captures.get(3).map(|m| m.as_str().to_string());
@@ -1150,16 +1148,21 @@ mod tests {
         let p = dir.path().join("Cartfile.resolved");
         std::fs::write(
             &p,
-            "git \"https://h/x#a@b\" \"4.0\"\ngit \"host:org/r.git?private_token=SECRET\" \"5.0\"\ngit \"user:tok@host:org/scp.git\" \"3.0\"\ngit \"https://user:tok@host/org/repo.git?t=1\" \"1.0\"\nbinary \"https://tok@host/x.json\" \"2.0\"\n",
+            "git \"https://h/x#a@b\" \"4.0\"\ngit \"https://user:SECRET@\" \"6.0\"\ngit \"https://user:SE#CRET@h/x\" \"6.0\"\ngit \"https://user:12?SECRET@h/x\" \"6.0\"\ngit \"SE?CRET@h:o/r\" \"6.0\"\ngit \"host:org/r.git?private_token=SECRET\" \"5.0\"\ngit \"user:tok@host:org/scp.git\" \"3.0\"\ngit \"https://user:tok@host/org/repo.git?t=1\" \"1.0\"\nbinary \"https://tok@host/x.json\" \"2.0\"\n",
         )
         .unwrap();
         let e = parse_cartfile_resolved(&p);
-        // ambiguous '@' after '#': entry kept, truncated before the '#'
-        assert_eq!(e[0].name, "https://h/x");
-        assert_eq!(e[1].name, "ssh://host/org/r.git");
-        assert_eq!(e[2].name, "ssh://host/org/scp.git");
-        assert_eq!(e[3].name, "https://host/org/repo.git");
-        assert_eq!(e[4].name, "https://host/x.json");
+        // ambiguous / empty values (the `#a@b` line, plus the leak probes) are dropped whole
+        let names: Vec<_> = e.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "ssh://host/org/r.git",
+                "ssh://host/org/scp.git",
+                "https://host/org/repo.git",
+                "https://host/x.json"
+            ]
+        );
         assert!(e.iter().all(|d| !d.id.contains("tok")));
     }
 
