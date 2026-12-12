@@ -72,10 +72,9 @@ pub enum UploadCommand {
     /// --deps/--timings are given, they ship from the same registration (no
     /// second POST): in the build-info bundle when the server offers it,
     /// otherwise as gzipped per-sidecar uploads (also if the bundle upload
-    /// fails, provided the server signed an endpoint for every sidecar; else
-    /// that failure is an error). A sidecar the server offers no endpoint for is reported with a
-    /// warning; the build is still registered and the exit code is unchanged
-    /// for that case.
+    /// fails, provided the server signed an endpoint for every sidecar). A
+    /// sidecar that still does not upload never fails a registered build: is reported with a warning (the build is still
+    /// registered, the build id is printed and the exit code is unchanged).
     Build {
         /// Registration metadata JSON — the POST body for
         /// `/v2/apps/<token>/builds`. The CLI injects `request_artifact_upload`
@@ -290,7 +289,7 @@ pub async fn dispatch(
                 dry_run,
                 out: out.as_deref(),
             };
-            if let build::Outcome::Uploaded { build_id } =
+            if let build::Outcome::Uploaded { build_id, .. } =
                 build::run(params, RetryPolicy::default()).await?
             {
                 // stdout carries the build id so the producer can correlate.

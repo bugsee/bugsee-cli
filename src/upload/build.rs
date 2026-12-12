@@ -29,9 +29,24 @@ use crate::upload::{build_info, chunked};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// Artefact PUT to the presigned URL; carries the server's build id.
-    Uploaded { build_id: String },
+    /// The build IS registered (and the artefact shipped, when requested).
+    /// `sidecar_failures` lists sidecars (deps/timings) that did not land —
+    /// a sidecar problem never un-registers the build; callers surface it as a
+    /// warning, not as a failed registration.
+    Uploaded {
+        build_id: String,
+        sidecar_failures: Vec<SidecarFailure>,
+    },
     /// `--dry-run`: artefact ZIP packed but no network I/O performed.
     DryRun,
+}
+
+/// A supplied sidecar that did not upload after the build was registered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidecarFailure {
+    /// `"dependencies"` or `"timings"`.
+    pub sidecar: &'static str,
+    pub reason: String,
 }
 
 /// Parameters for a single-PUT build upload.
@@ -240,11 +255,18 @@ pub async fn run(params: Params<'_>, policy: RetryPolicy) -> Result<Outcome> {
     //    gzipped and PUT individually. A sidecar the user supplied that the
     //    server offered NO endpoint for is reported with a warning — never
     //    dropped silently.
-    if want_build_info {
-        upload_sidecars(&client, policy, &params, &build_id, &endpoints).await?;
-    }
+    // A sidecar failure NEVER fails the run: the build is registered (and the
+    // artefact shipped), so it is reported on the outcome + as a warning.
+    let sidecar_failures = if want_build_info {
+        upload_sidecars(&client, policy, &params, &build_id, &endpoints).await
+    } else {
+        Vec::new()
+    };
 
-    Ok(Outcome::Uploaded { build_id })
+    Ok(Outcome::Uploaded {
+        build_id,
+        sidecar_failures,
+    })
 }
 
 impl Registration {
@@ -262,15 +284,16 @@ impl Registration {
 
 /// Ship the supplied deps/timings sidecars over whichever transport the server
 /// offered: the bundle when `build_info` is signed, otherwise the legacy
-/// per-sidecar endpoints, otherwise a loud warning. Returns the sidecars that
-/// could NOT be uploaded because the server offered no endpoint for them.
+/// per-sidecar endpoints, otherwise a loud warning. Never errors: returns the
+/// sidecars that did NOT land (no endpoint offered, or the PUT failed) — the
+/// build is already registered by then.
 async fn upload_sidecars(
     client: &reqwest::Client,
     policy: RetryPolicy,
     params: &Params<'_>,
     build_id: &str,
     endpoints: &SidecarEndpoints,
-) -> Result<Vec<&'static str>> {
+) -> Vec<SidecarFailure> {
     if !endpoints.build_info.is_empty() {
         let mut bi_entries: Vec<build_info::Entry> = Vec::new();
         if let Some(d) = params.deps {
@@ -298,18 +321,32 @@ async fn upload_sidecars(
         match build_info::run(bi, policy).await {
             Ok(_) => {
                 tracing::info!("build-info bundle uploaded (same registration)");
-                return Ok(Vec::new());
+                return Vec::new();
             }
             // The bundle failed in transit: the per-sidecar endpoints (signed
             // alongside it) are the soak fallback, so the statuses the server set
-            // to `uploading` do not stay stuck. Nothing to fall back to = real error.
+            // to `uploading` do not stay stuck. Nothing to fall back to = failure.
             Err(e) if has_fallback(params, endpoints) => {
                 tracing::warn!(
                     %build_id, error = %e,
                     "build-info bundle upload failed; falling back to per-sidecar endpoints"
                 );
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                tracing::warn!(
+                    %build_id, error = %e,
+                    "build registered, but the build-info bundle upload failed: \
+                     deps/timings were NOT uploaded"
+                );
+                return [("dependencies", params.deps), ("timings", params.timings)]
+                    .into_iter()
+                    .filter(|(_, src)| src.is_some())
+                    .map(|(sidecar, _)| SidecarFailure {
+                        sidecar,
+                        reason: e.to_string(),
+                    })
+                    .collect();
+            }
         }
     } else {
         tracing::info!(
@@ -317,8 +354,7 @@ async fn upload_sidecars(
              server-side); using the per-sidecar upload endpoints"
         );
     }
-    let mut skipped = Vec::new();
-    let mut first_err = None;
+    let mut failures = Vec::new();
     for (label, source, endpoint) in [
         ("dependencies", params.deps, endpoints.dependencies.as_str()),
         ("timings", params.timings, endpoints.timings.as_str()),
@@ -332,22 +368,28 @@ async fn upload_sidecars(
                  offered neither a build-info bundle endpoint nor a `{label}` upload \
                  endpoint"
             );
-            skipped.push(label);
+            failures.push(SidecarFailure {
+                sidecar: label,
+                reason: "the server offered no upload endpoint for it".into(),
+            });
             continue;
         }
         // One failed sidecar must not stop the others from being tried.
         match put_legacy_sidecar(client, policy, label, source, endpoint).await {
             Ok(()) => tracing::info!(sidecar = label, "sidecar uploaded (per-sidecar endpoint)"),
             Err(e) => {
-                tracing::warn!(sidecar = label, error = %e, "sidecar upload failed");
-                first_err.get_or_insert(e);
+                tracing::warn!(
+                    %build_id, sidecar = label, error = %e,
+                    "build registered, but the {label} sidecar upload failed"
+                );
+                failures.push(SidecarFailure {
+                    sidecar: label,
+                    reason: e.to_string(),
+                });
             }
         }
     }
-    match first_err {
-        Some(e) => Err(e),
-        None => Ok(skipped),
-    }
+    failures
 }
 
 /// Whether EVERY supplied sidecar has a per-sidecar endpoint to fall back to (a partial
@@ -619,7 +661,8 @@ mod tests {
         assert_eq!(
             outcome,
             Outcome::Uploaded {
-                build_id: "b1".into()
+                build_id: "b1".into(),
+                sidecar_failures: vec![]
             }
         );
 
@@ -750,7 +793,8 @@ mod tests {
         assert_eq!(
             outcome,
             Outcome::Uploaded {
-                build_id: "b2".into()
+                build_id: "b2".into(),
+                sidecar_failures: vec![]
             }
         );
 
@@ -818,7 +862,8 @@ mod tests {
         assert_eq!(
             outcome,
             Outcome::Uploaded {
-                build_id: "b9".into()
+                build_id: "b9".into(),
+                sidecar_failures: vec![]
             }
         );
 
@@ -859,7 +904,8 @@ mod tests {
         assert_eq!(
             outcome,
             Outcome::Uploaded {
-                build_id: "b10".into()
+                build_id: "b10".into(),
+                sidecar_failures: vec![]
             }
         );
         // Exactly one request — the registration POST. No PUTs at all.
@@ -902,6 +948,19 @@ mod tests {
     }
 
     // --- bundle kill switch off: per-sidecar endpoints ---------------------
+
+    /// The failed sidecars (name, status-code-in-reason) of a registered build.
+    fn failures(o: Outcome) -> Vec<(&'static str, String)> {
+        match o {
+            Outcome::Uploaded {
+                sidecar_failures, ..
+            } => sidecar_failures
+                .into_iter()
+                .map(|f| (f.sidecar, f.reason))
+                .collect(),
+            Outcome::DryRun => panic!("not a dry run"),
+        }
+    }
 
     fn gunzip(bytes: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -959,7 +1018,8 @@ mod tests {
         assert_eq!(
             outcome,
             Outcome::Uploaded {
-                build_id: "b3".into()
+                build_id: "b3".into(),
+                sidecar_failures: vec![]
             }
         );
 
@@ -1028,7 +1088,11 @@ mod tests {
         assert_eq!(
             outcome,
             Outcome::Uploaded {
-                build_id: "b4".into()
+                build_id: "b4".into(),
+                sidecar_failures: vec![SidecarFailure {
+                    sidecar: "timings",
+                    reason: "the server offered no upload endpoint for it".into()
+                }]
             }
         );
     }
@@ -1050,9 +1114,11 @@ mod tests {
             "b5",
             &SidecarEndpoints::default(),
         )
-        .await
-        .unwrap();
-        assert_eq!(skipped, vec!["dependencies", "timings"]);
+        .await;
+        assert_eq!(
+            skipped.iter().map(|f| f.sidecar).collect::<Vec<_>>(),
+            vec!["dependencies", "timings"]
+        );
 
         // Only the sidecars the user supplied are reported.
         params.timings = None;
@@ -1063,13 +1129,15 @@ mod tests {
             "b5",
             &SidecarEndpoints::default(),
         )
-        .await
-        .unwrap();
-        assert_eq!(skipped, vec!["dependencies"]);
+        .await;
+        assert_eq!(
+            skipped.iter().map(|f| f.sidecar).collect::<Vec<_>>(),
+            vec!["dependencies"]
+        );
     }
 
     #[tokio::test]
-    async fn sidecar_put_failure_is_an_error() {
+    async fn sidecar_put_failure_is_reported_not_fatal() {
         let server = MockServer::start().await;
         let tmp = tempfile::tempdir().unwrap();
         let deps = write(tmp.path(), "deps.json", b"{}");
@@ -1093,11 +1161,12 @@ mod tests {
         let mut params = base_params(&uri, &payload, Path::new(""));
         params.request_artifact_upload = false;
         params.deps = Some(&deps);
-        let err = run(params, RetryPolicy::none()).await.unwrap_err();
-        assert!(
-            matches!(err, Error::UploadServer { status: 403, .. }),
-            "{err:?}"
+        let f = failures(run(params, RetryPolicy::none()).await.unwrap());
+        assert_eq!(
+            f.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            vec!["dependencies"]
         );
+        assert!(f.iter().all(|(_, r)| r.contains("403")), "{f:?}");
     }
 
     #[tokio::test]
@@ -1173,13 +1242,14 @@ mod tests {
         assert_eq!(
             out,
             Outcome::Uploaded {
-                build_id: "b8".into()
+                build_id: "b8".into(),
+                sidecar_failures: vec![]
             }
         );
     }
 
     #[tokio::test]
-    async fn failed_bundle_without_fallback_is_an_error() {
+    async fn failed_bundle_without_fallback_is_reported_not_fatal() {
         let server = MockServer::start().await;
         let tmp = tempfile::tempdir().unwrap();
         let deps = write(tmp.path(), "deps.json", b"{}");
@@ -1200,15 +1270,16 @@ mod tests {
         let mut params = base_params(&u, &payload, Path::new(""));
         params.request_artifact_upload = false;
         params.deps = Some(&deps);
-        let err = run(params, RetryPolicy::none()).await.unwrap_err();
-        assert!(
-            matches!(err, Error::UploadServer { status: 500, .. }),
-            "{err:?}"
+        let f = failures(run(params, RetryPolicy::none()).await.unwrap());
+        assert_eq!(
+            f.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            vec!["dependencies"]
         );
+        assert!(f.iter().all(|(_, r)| r.contains("500")), "{f:?}");
     }
 
     #[tokio::test]
-    async fn partial_fallback_keeps_the_bundle_error() {
+    async fn partial_fallback_reports_the_bundle_failure() {
         let server = MockServer::start().await;
         let tmp = tempfile::tempdir().unwrap();
         let deps = write(tmp.path(), "deps.json", b"{}");
@@ -1235,12 +1306,13 @@ mod tests {
         params.request_artifact_upload = false;
         params.deps = Some(&deps);
         params.timings = Some(&timings);
-        // timings has no fallback endpoint -> the bundle failure must surface.
-        let err = run(params, RetryPolicy::none()).await.unwrap_err();
-        assert!(
-            matches!(err, Error::UploadServer { status: 500, .. }),
-            "{err:?}"
+        // timings has no fallback endpoint -> no fallback; both sidecars reported failed.
+        let f = failures(run(params, RetryPolicy::none()).await.unwrap());
+        assert_eq!(
+            f.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            vec!["dependencies", "timings"]
         );
+        assert!(f.iter().all(|(_, r)| r.contains("500")), "{f:?}");
     }
 
     #[tokio::test]
@@ -1332,11 +1404,12 @@ mod tests {
         params.request_artifact_upload = false;
         params.deps = Some(&deps);
         params.timings = Some(&timings);
-        let err = run(params, RetryPolicy::none()).await.unwrap_err();
-        assert!(
-            matches!(err, Error::UploadServer { status: 403, .. }),
-            "{err:?}"
+        let f = failures(run(params, RetryPolicy::none()).await.unwrap());
+        assert_eq!(
+            f.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            vec!["dependencies"]
         );
+        assert!(f.iter().all(|(_, r)| r.contains("403")), "{f:?}");
     }
 
     #[tokio::test]

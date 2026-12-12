@@ -957,6 +957,10 @@ pub(crate) struct PostActionReport {
     pub dsym_uploaded: bool,
     pub deps_collected: bool,
     pub timings: bool,
+    /// Sidecars (`"dependencies"` / `"timings"`) that did NOT upload although the
+    /// build registered. A sidecar failure never un-registers the build, so
+    /// `build_registered` stays true; this lets the producer see and retry them.
+    pub sidecar_failures: Vec<&'static str>,
     pub size_analysis: bool,
     /// `"pass"` / `"warn"` / `"fail"` / `"skip"`.
     pub size_check: &'static str,
@@ -1215,20 +1219,33 @@ async fn run_post_action_inner(
     // continue to the dSYM step, exactly as the agent does. `build_registered`
     // tracks the OUTCOME (did the POST + any artefact PUT succeed) for the
     // result report.
-    let build_registered = match build::run(params, RetryPolicy::default()).await {
-        Ok(outcome) => {
-            tracing::info!(
-                ?outcome,
-                request_artifact_upload,
-                "Bugsee: build registered"
-            );
-            true
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "Bugsee: build registration/upload failed (continuing)");
-            false
-        }
-    };
+    let (build_registered, sidecar_failures) =
+        match build::run(params, RetryPolicy::default()).await {
+            Ok(outcome) => {
+                tracing::info!(
+                    ?outcome,
+                    request_artifact_upload,
+                    "Bugsee: build registered"
+                );
+                let failed = match &outcome {
+                    build::Outcome::Uploaded {
+                        sidecar_failures, ..
+                    } => sidecar_failures.iter().map(|f| f.sidecar).collect(),
+                    build::Outcome::DryRun => Vec::new(),
+                };
+                (true, failed)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Bugsee: build registration/upload failed (continuing)");
+                (false, Vec::new())
+            }
+        };
+    if !sidecar_failures.is_empty() {
+        tracing::warn!(
+            ?sidecar_failures,
+            "Bugsee: build registered, but some build-info sidecars were NOT uploaded"
+        );
+    }
     // Bytes actually shipped only when we requested it AND the run succeeded.
     let artifact_uploaded = request_artifact_upload && build_registered;
     let deps_collected = deps_path.is_some();
@@ -1269,6 +1286,7 @@ async fn run_post_action_inner(
         dsym_uploaded,
         deps_collected,
         timings: timings_collected,
+        sidecar_failures,
         size_analysis: size_analysis_enabled,
         size_check,
         size_check_fail_line,
@@ -4221,6 +4239,50 @@ mod tests {
         assert!(report.build_registered);
         // server drops → wiremock asserts chunk-options + /chunked .expect(1)
         // fired, i.e. the chunked transport (not single-PUT) was taken.
+    }
+
+    /// A sidecar PUT failing AFTER a successful registration must not un-register
+    /// the build: `build_registered` stays true and the failed sidecar is named.
+    #[tokio::test]
+    async fn post_action_inner_sidecar_failure_keeps_build_registered() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (archive, srcroot, dsym_dir) = size_check_archive(tmp.path());
+        std::fs::write(
+            srcroot.join("Podfile.lock"),
+            "PODS:\n  - Alamofire (5.9.1)\n\nDEPENDENCIES:\n  - Alamofire (= 5.9.1)\n",
+        )
+        .unwrap();
+        // Bundle off: only the per-sidecar deps endpoint, and its PUT is refused.
+        Mock::given(method("POST"))
+            .and(path("/v2/apps/TKN/builds"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "result": {
+                    "build_id": "b1",
+                    "dependencies_upload_endpoint": format!("{}/deps", server.uri())
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/deps"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let env = env_of(&[
+            ("ACTION", "install"),
+            ("ARCHIVE_PATH", archive.to_str().unwrap()),
+            ("CONFIGURATION", "Release"),
+            ("SRCROOT", srcroot.to_str().unwrap()),
+            ("DWARF_DSYM_FOLDER_PATH", dsym_dir.to_str().unwrap()),
+        ]);
+        let report = run_post_action_inner(&env, &server.uri(), Some("TKN"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(report.build_registered, "the build IS registered");
+        assert_eq!(report.sidecar_failures, vec!["dependencies"]);
     }
 
     /// The happy path: with a decodable log and no opt-out, `report.timings` is

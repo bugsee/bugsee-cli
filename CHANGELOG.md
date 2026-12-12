@@ -70,7 +70,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (bugsee-cocoa#365) now matches this CLI for forked/local pods and for `Package.resolved` pins; the
   one remaining difference is a Carthage `git` entry given as a bare name or as `host/path` (no
   `://`), which the agent still tags `spm` with a `url` and this CLI lists without either.
-- `upload build` no longer drops `--deps`/`--timings` when the server's build-info bundle is switched off: it also requests the per-sidecar uploads and PUTs gzipped sidecars to them (also as a fallback if the bundle PUT fails), and warns when the server offers no endpoint for a supplied sidecar. Exit codes are unchanged for a registered build. (#112)
+- `upload build` no longer drops `--deps`/`--timings` when the server's build-info bundle is switched off: it also requests the per-sidecar uploads and PUTs gzipped sidecars to them (also as a fallback if the bundle PUT fails), and warns when a supplied sidecar cannot be uploaded. A sidecar failure after a successful registration no longer fails the run or flips `xcode post-action`'s `build_registered` to false; `post-action`'s report gains `sidecar_failures`. (#112)
 
 ## [0.9.0] - 2026-11-04
 
