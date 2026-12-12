@@ -2,9 +2,10 @@
 //!
 //! Registers the build (`POST /v2/apps/<token>/builds`) and PUTs the build
 //! artefact to the presigned URL the registration returns. One registration
-//! also yields the signed build-info endpoint, so when `--deps`/`--timings`
-//! are supplied this drives the build-info bundle in the SAME flow (pre-signed
-//! mode) — no second registration.
+//! also yields the signed sidecar endpoints, so when `--deps`/`--timings` are
+//! supplied they ship in the SAME flow (pre-signed mode) — no second
+//! registration: in the build-info bundle when the server offers it, else as
+//! gzipped per-sidecar uploads (the server's bundle kill switch may be off).
 //!
 //! The producer (Gradle plugin) owns *what* to upload (the metadata body, which
 //! files); the CLI owns *how* (ZIP packing, zstd, the registration handshake,
@@ -53,8 +54,8 @@ pub struct Params<'a> {
     pub request_artifact_upload: bool,
     /// Optional R8/ProGuard `mapping.txt`, packed (zstd) alongside the artefact.
     pub mapping: Option<&'a Path>,
-    /// Optional build-info sidecars — when present, the build-info bundle is
-    /// uploaded to the signed endpoint from the same registration.
+    /// Optional build-info sidecars — when present, they are uploaded from the
+    /// same registration: via the bundle endpoint, or the per-sidecar endpoints.
     pub deps: Option<&'a Path>,
     pub timings: Option<&'a Path>,
     /// Compression strategy for the mapping entry + the build-info bundle.
@@ -149,9 +150,9 @@ pub async fn run(params: Params<'_>, policy: RetryPolicy) -> Result<Outcome> {
     // producer's JSON + the `request_*_upload` flags the CLI owns.
     let metadata = build_metadata(&params, want_build_info).await?;
 
-    // 2. Register the build and learn the build id + signed build-info endpoint.
+    // 2. Register the build and learn the build id + the signed sidecar endpoints.
     //    When shipping, also upload the artefact (chunked or single-PUT). Both
-    //    transports yield the same two facts, so step 3 is identical for either.
+    //    transports yield the same facts, so step 3 is identical for either.
     let (build_id, endpoints) = if !params.request_artifact_upload {
         // Register-only: a single POST creates the build record (with the
         // producer's uuid / artifact_size); no artefact bytes ship.
@@ -1160,6 +1161,7 @@ mod tests {
             .await;
         Mock::given(method("PUT"))
             .and(path("/deps"))
+            .and(header("content-type", "application/octet-stream"))
             .respond_with(ResponseTemplate::new(200))
             .expect(1)
             .mount(&server)
@@ -1279,6 +1281,7 @@ mod tests {
         for p in ["/deps", "/timings"] {
             Mock::given(method("PUT"))
                 .and(path(p))
+                .and(header("content-type", "application/octet-stream"))
                 .respond_with(ResponseTemplate::new(200))
                 .expect(1)
                 .mount(&server)

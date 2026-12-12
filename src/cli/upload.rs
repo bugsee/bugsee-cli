@@ -71,9 +71,11 @@ pub enum UploadCommand {
     /// chunked protocol with --chunked (for large artefacts). When
     /// --deps/--timings are given, they ship from the same registration (no
     /// second POST): in the build-info bundle when the server offers it,
-    /// otherwise (or if the bundle upload fails) as gzipped per-sidecar
-    /// uploads. A sidecar the server offers no endpoint for is reported with a
-    /// warning; the build is still registered and the exit code unchanged.
+    /// otherwise as gzipped per-sidecar uploads (also if the bundle upload
+    /// fails, provided the server signed an endpoint for every sidecar; else
+    /// that failure is an error). A sidecar the server offers no endpoint for is reported with a
+    /// warning; the build is still registered and the exit code is unchanged
+    /// for that case.
     Build {
         /// Registration metadata JSON — the POST body for
         /// `/v2/apps/<token>/builds`. The CLI injects `request_artifact_upload`

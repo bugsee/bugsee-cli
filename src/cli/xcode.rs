@@ -928,7 +928,7 @@ fn build_registration_payload(
     // bundle (Phase D) carries the deps as a ZIP entry, so
     // `request_build_info_upload` (injected by `build::build_metadata`) is the
     // actual transport — but we keep `request_dependencies_upload` set too so
-    // the legacy per-blob path stays available for non-flagged orgs during the
+    // the per-blob path stays available for when the server-wide bundle kill switch is off, during the
     // soak, exactly as the agent does.
     if let Some(summary) = deps_summary_value {
         payload.insert("request_dependencies_upload".into(), Value::Bool(true));
