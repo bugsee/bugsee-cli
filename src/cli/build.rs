@@ -68,8 +68,8 @@ The HTTP stack honours HTTP_PROXY / HTTPS_PROXY / NO_PROXY and retries 408,
 429, 5xx and transport errors.";
 
 const SIZE_CHECK_HELP: &str = "\
-Environment variables (a flag overrides its variable; a value that is zero,
-negative or malformed disables that gate):
+Environment variables (a flag overrides its variable; a variable that is zero,
+negative or malformed disables that gate, while a malformed flag is exit 20):
   BUGSEE_SIZE_CHECK_WARNING_PCT    warn when growth reaches this percent
   BUGSEE_SIZE_CHECK_FAIL_PCT       fail when growth reaches this percent
   BUGSEE_SIZE_CHECK_WARNING_BYTES  warn when growth reaches this many bytes
@@ -165,7 +165,9 @@ pub struct SizeCheckArgs {
     fail_bytes: Option<String>,
 
     /// Print the verdict as JSON on stdout (nothing else goes to stdout). The
-    /// human-readable line goes to stderr either way.
+    /// human-readable line goes to stderr either way. `verdict` is the
+    /// authority: `delta_pct` is a raw float (10000 -> 12900 reads
+    /// 28.999999999999996) while the gates compare in exact integer math.
     #[arg(long)]
     json: bool,
 }
@@ -272,14 +274,13 @@ async fn run(
         }
         BuildCommand::SizeCheck(args) => {
             let req = request(&args.lookup, endpoint, &app_token)?;
-            let artifact_size = match args.artifact_size {
-                Some(n) if n > 0 => n,
-                _ => {
-                    return Err(config_invalid(
-                        "--artifact-size is required and must be greater than 0",
-                    ))
-                }
-            };
+            let artifact_size =
+                match args.artifact_size {
+                    Some(n) if n > 0 && n <= i64::MAX as u64 => n,
+                    _ => return Err(config_invalid(
+                        "--artifact-size is required and must be between 1 and 9223372036854775807",
+                    )),
+                };
             let thresholds = thresholds_from(&args, env)?;
             let verdict = if thresholds.is_empty() {
                 Outcome::skipped(
@@ -557,6 +558,8 @@ mod tests {
         for args in [
             size_args(None, Some("10")),
             size_args(Some(0), Some("10")),
+            size_args(Some(i64::MAX as u64 + 1), Some("10")),
+            size_args(Some(u64::MAX), Some("10")),
             size_args(Some(5), Some("abc")),
             {
                 let mut a = size_args(Some(5), Some("10"));

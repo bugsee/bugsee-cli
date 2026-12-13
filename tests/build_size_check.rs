@@ -470,3 +470,17 @@ async fn baseline_fail_on_error_and_a_rejected_token_exit_with_their_codes() {
     .await;
     assert_eq!((code, json), (21, Value::Null));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_artifact_size_beyond_i64_is_rejected_not_wrapped() {
+    let server = baseline_server(1000).await;
+    for size in ["9223372036854775808", "18446744073709551615"] {
+        let (code, _, _) = run(
+            &server.uri(),
+            &check_with(&["--artifact-size", size, "--fail-pct", "10"]),
+            &[],
+        )
+        .await;
+        assert_eq!(code, 20, "{size}");
+    }
+}
