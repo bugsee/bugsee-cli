@@ -454,7 +454,7 @@ pub async fn lookup_baseline(
         _ => Lookup::Unavailable(Error::UploadServer {
             status: status.as_u16(),
             message: format!(
-                "baseline response could not be parsed (no `build` field) — body preview: {}",
+                "baseline response could not be parsed (no usable `build` field) — body preview: {}",
                 http::truncate_for_log(&text, 200)
             ),
         }),

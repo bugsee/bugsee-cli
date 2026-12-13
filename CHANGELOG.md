@@ -30,9 +30,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and is listed in `sidecar_failures`, so callers such as the JavaScript bundler plugins can tell
   "registered, sidecar failed" from a failed registration without parsing stderr, and know not to retry
   (a second registration POST can double-register). Without `--json` stdout is unchanged (the bare build
-  id) and the `build registered` log line stays. `sidecar` is `"dependencies"` or `"timings"`. The object
-  is printed only when the command exits 0; on any error (including one after the registration POST
-  succeeded, e.g. an artefact PUT failure) stdout is empty and the exit code is non-zero.
+  id) and the `build registered` log line stays. `sidecar` is `"dependencies"` or `"timings"`. Since
+  #135 the object is also printed when a step after a successful registration fails (see Fixed); an error
+  before registration prints nothing and exits non-zero.
 - **`build baseline` and `build size-check`: the size check for every artefact format (#121).** The check
   was reachable only through `xcode post-action` (and hardcoded `format=ipa`), so the JavaScript bundler
   plugins queried the endpoint with a plain `fetch` and lost the CLI's `HTTP_PROXY`/`HTTPS_PROXY`

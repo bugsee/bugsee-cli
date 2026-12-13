@@ -118,8 +118,9 @@ pub async fn run(params: Params<'_>, policy: RetryPolicy) -> Result<Outcome> {
 
 /// [`run`] that also reports whether the build got registered before the run ended, so a caller can
 /// tell "registered, a later step failed" from "never registered" when the result is an `Err`.
-/// `Some(id)` once the server accepted the registration (`id` is empty when it signed an endpoint
-/// but returned no build id); `None` when it never did.
+/// Only the single-PUT artefact path can fail after registering, so only it sets `Some(id)` (`id` is
+/// empty when the server returned no build id); on the chunked and register-only paths nothing can
+/// fail after registration and this stays `None`. Read it on `Err` only.
 pub async fn run_reporting(
     params: Params<'_>,
     policy: RetryPolicy,
