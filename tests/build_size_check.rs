@@ -484,3 +484,41 @@ async fn an_artifact_size_beyond_i64_is_rejected_not_wrapped() {
         assert_eq!(code, 20, "{size}");
     }
 }
+
+/// The REAL appserver answers every error with HTTP 200 and the error at the
+/// top level (`{ ok: false, error: { type } }`), not a 4xx.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejected_token_reported_as_http_200_exits_21_in_strict_mode() {
+    let real = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(BASELINE_PATH))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                json!({ "ok": false, "error": { "type": "ApplicationNotFoundError" } }),
+            ),
+        )
+        .mount(&real)
+        .await;
+    for args in [
+        vec![
+            "baseline",
+            "--package-id",
+            "p",
+            "--format",
+            "js",
+            "--fail-on-error",
+        ],
+        check_with(&["--artifact-size", "5", "--fail-pct", "1", "--fail-on-error"]),
+    ] {
+        let (code, json, _) = run(&real.uri(), &args, &[]).await;
+        assert_eq!((code, json), (21, Value::Null), "{args:?}");
+    }
+    // Without --fail-on-error it is still just an outage.
+    let (code, json, _) = run(
+        &real.uri(),
+        &check_with(&["--artifact-size", "5", "--fail-pct", "1"]),
+        &[],
+    )
+    .await;
+    assert_eq!((code, &json["reason"]), (0, &json!("baseline_unavailable")));
+}
