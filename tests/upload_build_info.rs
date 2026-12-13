@@ -454,3 +454,28 @@ async fn upload_build_json_never_echoes_credentials_from_a_storage_error_body() 
         assert!(!stderr.contains(leak), "{leak} leaked to stderr: {stderr}");
     }
 }
+
+/// Registration succeeds but signs no artefact `endpoint`: still a post-registration failure, so the
+/// `--json` object (with the build id) is printed and the exit is non-zero.
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_build_json_prints_the_object_when_registration_signs_no_artefact_endpoint() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true, "result": { "build_id": "b-noep" }
+        })))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = write(tmp.path(), "p.json", r#"{"uuid":"abc"}"#);
+    let artifact = write(tmp.path(), "app.apk", "bytes");
+    let uri = server.uri();
+    let out = tokio::task::spawn_blocking(move || upload_build_json(uri, payload, artifact))
+        .await
+        .unwrap();
+    assert!(!out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON object");
+    assert_eq!(v["build_registered"], true);
+    assert_eq!(v["build_id"], "b-noep");
+    assert!(v["error"].as_str().unwrap().contains("no artefact"), "{v}");
+}

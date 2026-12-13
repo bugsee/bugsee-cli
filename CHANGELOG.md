@@ -23,13 +23,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `LC_UUID` is readable; with the random fallback uuid a re-run cannot match its first attempt. `build size-check` already forwards
   `--exclude-uuid`.
 
-- **Failed storage uploads no longer echo the storage response body (security).** A failed PUT to object
-  storage (artefact, chunk, symbol, build-info and sidecar PUTs) used to put up to 512 bytes of the raw
-  response into the error text (stderr, `--json` `error`, `sidecar_failures[].reason`). An S3
-  `SignatureDoesNotMatch` body echoes the presigned query (`X-Amz-Credential`, `X-Amz-Security-Token`,
-  `X-Amz-Signature`) and the signing inputs. The error now carries only the HTTP status, the parsed
-  S3 `<Code>` and a `<Message>` that holds no request data (else just the code).
-
 ### Added
 - **`upload build --json`: a stable machine-readable outcome (#110).** Prints one JSON object on stdout:
   `{"build_registered", "build_id", "sidecar_failures":[{"sidecar","reason"}], "dry_run"}`. A build-info
@@ -52,6 +45,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   must raise its minimum CLI version to the release containing it.**
 
 ### Security
+- **Failed storage uploads no longer echo the storage response body (security).** A failed PUT to object
+  storage (artefact, chunk, symbol, build-info and sidecar PUTs) used to put up to 512 bytes of the raw
+  response into the error text (stderr, `--json` `error`, `sidecar_failures[].reason`). An S3
+  `SignatureDoesNotMatch` body echoes the presigned query (`X-Amz-Credential`, `X-Amz-Security-Token`,
+  `X-Amz-Signature`) and the signing inputs. The error now carries only the HTTP status, the parsed
+  S3 `<Code>` and a `<Message>` that holds no request data (else just the code).
 - **`ios-deps` no longer sends credentials embedded in a Swift package URL ([#113]).** The
   `url` of an SPM dependency (`Package.resolved` `location` / `repositoryURL`) was copied
   verbatim into `dependencies.json`, so a private-package pin such as

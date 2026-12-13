@@ -878,8 +878,6 @@ mod tests {
         assert_eq!(reqs[0].body, data);
     }
 
-    /// Each retry re-opens the file: the second attempt must carry the full body,
-    /// not whatever a shared cursor had left over.
     #[tokio::test]
     async fn put_payload_error_never_echoes_the_storage_body() {
         let server = MockServer::start().await;
@@ -905,6 +903,8 @@ mod tests {
         }
     }
 
+    /// Each retry re-opens the file: the second attempt must carry the full body,
+    /// not whatever a shared cursor had left over.
     #[tokio::test]
     async fn put_payload_retry_resends_the_complete_body() {
         let server = MockServer::start().await;

@@ -340,7 +340,8 @@ fn render_build_outcome(outcome: &build::Outcome, json: bool) -> Option<String> 
         ) => Some(
             serde_json::json!({
                 "build_registered": true,
-                "build_id": build_id,
+                // Empty = the server acknowledged without an id: null, as in the failure object.
+                "build_id": if build_id.is_empty() { None } else { Some(build_id.as_str()) },
                 "sidecar_failures": sidecar_failures
                     .iter()
                     .map(|f| serde_json::json!({ "sidecar": f.sidecar, "reason": f.reason }))
@@ -434,6 +435,19 @@ mod tests {
             serde_json::json!({"build_registered": true, "build_id": "b1",
                 "sidecar_failures": [{"sidecar": "timings", "reason": "boom"}], "dry_run": false})
         );
+        let anon: serde_json::Value = serde_json::from_str(
+            &render_build_outcome(
+                &build::Outcome::Uploaded {
+                    build_id: String::new(),
+                    sidecar_failures: vec![],
+                },
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(anon["build_id"], serde_json::Value::Null);
+        assert_eq!(anon["build_registered"], true);
         let clean: serde_json::Value =
             serde_json::from_str(&render_build_outcome(&uploaded(vec![]), true).unwrap()).unwrap();
         assert_eq!(clean["sidecar_failures"], serde_json::json!([]));

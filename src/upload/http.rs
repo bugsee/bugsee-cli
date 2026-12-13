@@ -299,7 +299,9 @@ pub fn storage_error_message(body: &str) -> String {
     };
     let message = tag(body, "Message").filter(|m| {
         let l = m.to_ascii_lowercase();
-        m.len() <= 200
+        !m.is_empty()
+            && m.len() <= 200
+            && !m.chars().any(char::is_control)
             && !m.contains(['<', '&', '=', '/', '%'])
             && !has_long_token(m)
             && !["x-amz", "credential"].iter().any(|bad| l.contains(bad))
@@ -665,6 +667,10 @@ mod tests {
             "a&b",
             "a<b",
             "a%2Db",
+            "a\nb",
+            "a\x1b[31mb",
+            "a\tb",
+            "   ",
             "see X-Amz-Foo",
             "see x-amz-foo",
             "the Credential was bad",
@@ -680,6 +686,10 @@ mod tests {
                 "{msg}"
             );
         }
+        assert_eq!(
+            storage_error_message("<Code>E</Code><Message></Message>"),
+            "storage error E"
+        );
         assert_eq!(
             storage_error_message("<Error><Code>AccessDenied</Code></Error>"),
             "storage error AccessDenied"
