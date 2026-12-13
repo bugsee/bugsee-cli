@@ -15,6 +15,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--exclude-uuid`.
 
 ### Added
+- **`upload build --json`: a stable machine-readable outcome (#110).** Prints one JSON object on stdout:
+  `{"build_registered", "build_id", "sidecar_failures":[{"sidecar","reason"}], "dry_run"}`. A build-info
+  sidecar (deps/timings) failure after a successful registration still exits 0 (the build IS registered)
+  and is listed in `sidecar_failures`, so callers such as the JavaScript bundler plugins can tell
+  "registered, sidecar failed" from a failed registration without parsing stderr, and know not to retry
+  (a second registration POST can double-register). Without `--json` stdout is unchanged (the bare build
+  id) and the `build registered` log line stays.
 - **`build baseline` and `build size-check`: the size check for every artefact format (#121).** The check
   was reachable only through `xcode post-action` (and hardcoded `format=ipa`), so the JavaScript bundler
   plugins queried the endpoint with a plain `fetch` and lost the CLI's `HTTP_PROXY`/`HTTPS_PROXY`
@@ -51,7 +58,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   "https://h/org/Foo.git"` is `library::Foo`, `binary ".../Bin.json"` is `library::Bin.json`, a
   `github "owner/repo"` shorthand keeps `owner/repo`. The remote `url` (redacted; never for a local
   path or `file:` url) and `spm` ecosystem are unchanged; `binary` has neither. Lines of any other
-  kind are skipped, as the agent does. Two repos with the same basename now share an `id` (the first is kept and a warning is logged). An entry with no derivable name (`.../.git`, `/`) is dropped with a warning; the agent still emits it as `library::`.
+  kind are skipped, as the agent does. Two repos with the same basename now share an `id` (the first is kept and a warning is logged). An entry with no derivable name (`.../.git`, `/`) is dropped with a warning; the Python agent dropped these too (bugsee-cocoa #368), so the two agree.
 - **`xcode post-action` size check: a percent threshold is now inclusive at exact equality (#122).** The
   gate compared a rounded float percentage, so 10000 -> 12900 bytes (28.999999999999996%) missed a 29%
   gate. It now compares `delta * 100 >= threshold * base` in exact integer math on the threshold's decimal

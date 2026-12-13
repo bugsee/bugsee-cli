@@ -239,3 +239,57 @@ async fn binary_happy_path_against_mock_server() {
     result.unwrap();
     // server drops here → wiremock verifies the .expect(1) counts were met.
 }
+
+/// `upload build --json`: a registered build whose sidecar PUT failed is distinguishable from a
+/// failed registration -- exit 0, `build_registered: true`, the failure listed -- so a caller never
+/// has to parse stderr or retry (a second registration POST can double-register).
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_build_json_reports_registered_build_with_a_failed_sidecar() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "result": {
+                "build_id": "b-json",
+                "timings_upload_endpoint": format!("{}/t", server.uri())
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(wm_path("/t"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = write(tmp.path(), "p.json", r#"{"uuid":"abc"}"#);
+    let timings = write(tmp.path(), "t.json", "{}");
+    let uri = server.uri();
+    let out = tokio::task::spawn_blocking(move || {
+        cli()
+            .args([
+                "--app-token",
+                "TKN",
+                "--endpoint",
+                &uri,
+                "upload",
+                "build",
+                "--payload-json",
+                &payload,
+                "--timings",
+                &timings,
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "exit 0: {:?}", out);
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout is one JSON object");
+    assert_eq!(v["build_registered"], true);
+    assert_eq!(v["build_id"], "b-json");
+    assert_eq!(v["sidecar_failures"][0]["sidecar"], "timings");
+    assert_eq!(v["dry_run"], false);
+}

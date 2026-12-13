@@ -896,8 +896,8 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
         };
         if name.is_empty() {
             // `git ".../.git"` / `git "/"`: a nameless entry would put a bogus `library::`
-            // dependency in the graph (the Podfile.lock parser drops these too). The agent
-            // still emits it; see the CHANGELOG.
+            // dependency in the graph (the Podfile.lock parser drops these too). The Python
+            // agent dropped them as well (bugsee-cocoa #368), so the two now agree.
             tracing::warn!("ios-deps: dropping a Cartfile entry with no derivable name");
             continue;
         }
