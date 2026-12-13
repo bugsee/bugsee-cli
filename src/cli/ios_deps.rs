@@ -527,55 +527,79 @@ pub fn parse_package_resolved(path: &Path) -> Vec<DepEntry> {
 ///
 /// Drops userinfo (`user:token@`), query (`?token=`) and fragment
 /// (`#frag`); keeps scheme, host, port and path, so the OSV `SwiftURL`
-/// lookup (which keys on host + path) is unaffected.
+/// lookup (which keys on host + path) is unaffected. Credentials outrank
+/// precision, so anything ambiguous is OMITTED (`None`), never guessed:
 ///
-/// Deliberately conservative: userinfo is everything before the LAST `@`
-/// in the whole string (before any `?`/`#` cut), so a token containing
-/// `/`, `?` or `#` cannot leak its head. The cost: a legitimate `@` later
-/// in a path replaces the host with whatever follows it
-/// (`https://h/x@github.com/o/r` -> `https://github.com/o/r`), which is
-/// acceptable for a value that is only a lookup key and vanishingly rare
-/// in real SPM pins.
+/// 1. Fragment, then query, are cut.
+/// 2. `scheme://authority/path`: the authority is the text up to the first
+///    `/`. If no `@` follows that `/`, userinfo is stripped up to the last
+///    `@` inside the authority (`https://u:p@host/x` -> `https://host/x`;
+///    `ssh://git@host/o/r` loses its `git@` too).
+/// 3. An `@` AFTER the first `/` is ambiguous (an `@` in a path such as
+///    `/org/pkg@1.0.git`, or an unencoded `/` in a password) -> `None`. An
+///    `?`/`#` inside the authority followed by an `@` is likewise `None`.
+/// 4. scp-style `[user@]host:org/repo` -> `ssh://host/org/repo` (same shape
+///    as the `ssh://` form, no `user@`), under the same `@`-after-`/` rule.
+/// 5. No scheme and not scp-style (`/abs`, `./rel`, `C:\x`, `lib@v2/Foo`):
+///    a local path, returned untouched apart from query/fragment; there is
+///    no authority to strip, so two paths differing only before an `@`
+///    stay distinct.
 ///
-/// - `scheme://[userinfo@]host[:port]/path` -> `scheme://host[:port]/path`
-///   (`ssh://git@host/org/repo` loses its `git@` too).
-/// - scp-style `[user@]host:org/repo` -> `ssh://host/org/repo`: the same
-///   normalised shape as the `ssh://` form, and no `user@` is emitted.
-/// - Local paths (`/abs`, `./rel`, `file:///abs`, `C:\x`) are kept, minus
-///   any query/fragment.
-/// - Returns `None` when nothing is left, or when an `@` follows the first
-///   `?`/`#` (ambiguous: userinfo vs query), so the entry has no `url`.
+/// Returns `None` when nothing is left or the value is ambiguous; the
+/// entry then simply has no `url`.
 pub(crate) fn sanitize_dep_url(raw: &str) -> Option<String> {
     let raw = raw.trim();
-    let (scheme, rest) = match raw.split_once("://") {
-        Some((sc, r))
-            if sc.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-                && sc
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) =>
-        {
-            (Some(sc), r)
-        }
-        _ => (None, raw),
+    let scheme_split = raw.split_once("://");
+    // Offset where the authority (or scp head) starts.
+    let start = scheme_split.map_or(0, |(sc, _)| sc.len() + 3);
+    let Some(cut) = raw.find(['#', '?']) else {
+        return sanitize_cut(raw, scheme_split.map(|(sc, _)| sc), start);
     };
-    // Userinfo first (over the whole string), then query/fragment. An `@`
-    // after the first `?`/`#` is ambiguous (secret-bearing userinfo or an
-    // `@` inside the query): drop the url rather than guess.
-    if let (Some(q), Some(at)) = (rest.find(['#', '?']), rest.rfind('@')) {
-        if q < at {
+    // `?`/`#` before the first `/`, then an `@` before the next `/`: the
+    // cut sits inside userinfo (`https://SE?CRET@h/x`) -> ambiguous.
+    let first_slash = raw[start.min(raw.len())..].find('/').map(|i| i + start);
+    if first_slash.is_none_or(|f| cut < f) {
+        let tail = &raw[cut..];
+        let tail = &tail[..tail.find('/').unwrap_or(tail.len())];
+        if tail.contains('@') {
             return None;
         }
     }
-    let rest = rest.rsplit_once('@').map_or(rest, |(_, t)| t);
-    let rest = &rest[..rest.find(['#', '?']).unwrap_or(rest.len())];
+    sanitize_cut(&raw[..cut], scheme_split.map(|(sc, _)| sc), start)
+}
 
-    let out = match scheme {
-        Some(sc) if sc.eq_ignore_ascii_case("file") => format!("{sc}://{rest}"),
-        Some(_) if rest.is_empty() => return None,
-        Some(sc) => format!("{sc}://{rest}"),
-        None => scp_to_ssh(rest),
-    };
-    (!out.is_empty()).then_some(out)
+/// `s` is the URL with query/fragment already removed.
+fn sanitize_cut(s: &str, scheme: Option<&str>, start: usize) -> Option<String> {
+    let start = start.min(s.len());
+    let rest = &s[start..];
+    let slash = rest.find('/');
+    let (authority, path) = rest.split_at(slash.unwrap_or(rest.len()));
+    if let Some(sc) = scheme {
+        if path.contains('@') {
+            return None;
+        }
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let file = sc.eq_ignore_ascii_case("file");
+        if host.is_empty() && !file {
+            return None;
+        }
+        return Some(format!("{sc}://{host}{path}"));
+    }
+    // No scheme: scp-style only when the head (up to the first `/`) has a
+    // `:` that is not a Windows drive; otherwise a local path, untouched.
+    let b = s.as_bytes();
+    let drive = b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && b.get(2).is_none_or(|c| matches!(c, b'\\' | b'/'));
+    if drive || !authority.contains(':') {
+        return (!s.is_empty()).then(|| s.to_string());
+    }
+    if path.contains('@') {
+        return None;
+    }
+    let host_part = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    Some(scp_to_ssh(&format!("{host_part}{path}")))
 }
 
 /// `host:org/repo` / `[::1]:org/repo` -> `ssh://host/org/repo`; anything
@@ -1110,8 +1134,7 @@ mod tests {
 
     #[test]
     fn sanitize_malformed_never_leaks() {
-        assert_eq!(san("tok3n@host/org/repo"), Some("host/org/repo".into()));
-        assert_eq!(san("1ht!tp://tok3n@host/x"), Some("host/x".into()));
+        assert_eq!(san("1ht!tp://tok3n@host/x"), Some("1ht!tp://host/x".into()));
         assert_eq!(san(""), None);
         assert_eq!(san("   "), None);
         assert_eq!(san("?token=abc"), None);
@@ -1127,27 +1150,63 @@ mod tests {
             "https://user/name:SECRET@h/x",
             "user:SE/CRET@h:o/r",
             "ssh://git:SE/CRET@h/o/r",
-            "C:/SECRET@h/x",
-            "\u{fc}:SECRET@h\u{f6}st/x",
-        ] {
-            let out = san(raw).unwrap();
-            for frag in ["SECRET", "CRET", "ER@", "user:", "SE/", "SE?", "SE#", "12?"] {
-                assert!(!out.contains(frag), "{raw} -> {out} leaks {frag}");
-            }
-        }
-        // `@` after a `?`/`#`: ambiguous, so the url is omitted.
-        for raw in [
             "https://host/x?email=a@b.com&token=SECRET",
             "https://host/x#a@b&token=SECRET",
-            "ftp://h/x?SEC@RET",
-            "https://SE?CRET@h/x",
-            "https://user:12?SECRET@h/x",
-            "https://user:SE#CRET@h/x",
+            "\u{fc}:SECRET@h\u{f6}st/x",
+        ] {
+            // Either cleaned or omitted, never carrying any part of a secret.
+            if let Some(out) = san(raw) {
+                for frag in ["SECRET", "CRET", "ER@", "user:", "SE/", "SE?", "SE#", "12?"] {
+                    assert!(!out.contains(frag), "{raw} -> {out} leaks {frag}");
+                }
+            }
+        }
+        // An `@` after the first `/` (path `@` or a raw `/` in a password) is
+        // ambiguous: omit, never guess a host.
+        for raw in [
+            "https://u:SE/CRET@h/x",
+            "https://us/ER@h/x",
+            "https://user/name:SECRET@h/x",
+            "ssh://git:SE/CRET@h/o/r",
+            "user:SE/CRET@h:o/r",
+            "https://host/org/pkg@1.0.git",
+            "https://h/x@github.com/o/r",
+            "git@host:org/pkg@1.0.git",
         ] {
             assert_eq!(san(raw), None, "{raw}");
         }
-        assert_eq!(san("https://user:SE/CRET@h/x"), Some("https://h/x".into()));
-        assert_eq!(san("user:SE/CRET@h:o/r"), Some("ssh://h/o/r".into()));
+        // `?`/`#` inside userinfo followed by `@`: ambiguous, omitted.
+        for raw in [
+            "ftp://h?SEC@RET",
+            "https://SE?CRET@h/x",
+            "https://user:12?SECRET@h/x",
+            "https://user:SE#CRET@h/x",
+            "SE?CRET@h:o/r",
+        ] {
+            assert_eq!(san(raw), None, "{raw}");
+        }
+        // `@` only in the query/fragment: just cut.
+        assert_eq!(
+            san("https://host/x?email=a@b.com&token=SECRET"),
+            Some("https://host/x".into())
+        );
+        assert_eq!(san("https://host/x#a@b"), Some("https://host/x".into()));
+        assert_eq!(san("ftp://h/x?SEC@RET"), Some("ftp://h/x".into()));
+    }
+
+    #[test]
+    fn sanitize_local_paths_with_at_stay_distinct() {
+        for p in [
+            "/Users/me/lib@v2/Foo",
+            "/Users/me/other@v2/Foo",
+            "./a@b/c",
+            "lib@v2/Foo",
+            "C:/a@b/c",
+            "tok3n@host/org/repo",
+        ] {
+            assert_eq!(san(p), Some(p.to_string()), "{p}");
+        }
+        assert_ne!(san("/Users/me/lib@v2/Foo"), san("/Users/me/other@v2/Foo"));
     }
 
     #[test]
@@ -1156,17 +1215,21 @@ mod tests {
         let p = dir.path().join("Cartfile.resolved");
         std::fs::write(
             &p,
-            "git \"github.com:org/q.git\" \"7.0\"\ngit \"github.com:org/q.git?token=x\" \"7.0\"\ngit \"https://h/x#a@b\" \"4.0\"\ngit \"https://user:SECRET@\" \"6.0\"\ngit \"https://user:SE#CRET@h/x\" \"6.0\"\ngit \"https://user:12?SECRET@h/x\" \"6.0\"\ngit \"SE?CRET@h:o/r\" \"6.0\"\ngit \"host:org/r.git?private_token=SECRET\" \"5.0\"\ngit \"user:tok@host:org/scp.git\" \"3.0\"\ngit \"https://user:tok@host/org/repo.git?t=1\" \"1.0\"\nbinary \"https://tok@host/x.json\" \"2.0\"\n",
+            "git \"/Users/me/lib@v2/Foo\" \"8.0\"\ngit \"/Users/me/other@v2/Foo\" \"8.0\"\ngit \"https://host/org/pkg@1.0.git\" \"9.0\"\ngit \"github.com:org/q.git\" \"7.0\"\ngit \"github.com:org/q.git?token=x\" \"7.0\"\ngit \"https://h/x#a@b\" \"4.0\"\ngit \"https://user:SECRET@\" \"6.0\"\ngit \"https://user:SE#CRET@h/x\" \"6.0\"\ngit \"https://user:12?SECRET@h/x\" \"6.0\"\ngit \"SE?CRET@h:o/r\" \"6.0\"\ngit \"host:org/r.git?private_token=SECRET\" \"5.0\"\ngit \"user:tok@host:org/scp.git\" \"3.0\"\ngit \"https://user:tok@host/org/repo.git?t=1\" \"1.0\"\nbinary \"https://tok@host/x.json\" \"2.0\"\n",
         )
         .unwrap();
         let e = parse_cartfile_resolved(&p);
-        // ambiguous / empty values (the `#a@b` line, plus the leak probes) are dropped whole
+        // ambiguous values (`@` in the path, `?`/`#` inside userinfo) are dropped whole;
+        // local paths with `@` stay untouched and distinct
         let names: Vec<_> = e.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(
             names,
             [
+                "/Users/me/lib@v2/Foo",
+                "/Users/me/other@v2/Foo",
                 "ssh://github.com/org/q.git",
                 "ssh://github.com/org/q.git",
+                "https://h/x",
                 "ssh://host/org/r.git",
                 "ssh://host/org/scp.git",
                 "https://host/org/repo.git",
