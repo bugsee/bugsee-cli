@@ -575,6 +575,10 @@ fn sanitize_cut(s: &str, scheme: Option<&str>, start: usize) -> Option<String> {
     let slash = rest.find('/');
     let (authority, path) = rest.split_at(slash.unwrap_or(rest.len()));
     if let Some(sc) = scheme {
+        // `file:///a@b/c`: empty authority, so nothing to strip; a local path.
+        if sc.eq_ignore_ascii_case("file") && authority.is_empty() {
+            return Some(format!("{sc}://{path}"));
+        }
         if path.contains('@') {
             return None;
         }
@@ -592,7 +596,8 @@ fn sanitize_cut(s: &str, scheme: Option<&str>, start: usize) -> Option<String> {
         && b[0].is_ascii_alphabetic()
         && b[1] == b':'
         && b.get(2).is_none_or(|c| matches!(c, b'\\' | b'/'));
-    if drive || !authority.contains(':') {
+    let file_uri = s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:"));
+    if drive || file_uri || !authority.contains(':') {
         return (!s.is_empty()).then(|| s.to_string());
     }
     if path.contains('@') {
