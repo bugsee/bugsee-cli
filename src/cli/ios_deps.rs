@@ -811,6 +811,18 @@ fn redact_authority(scheme: Option<&str>, rest: &str, t: &str, start: usize) -> 
 
 // ─── Cartfile.resolved parser ───────────────────────────────────────
 
+/// Record `id -> redacted location`; true when `id` was already seen with a DIFFERENT
+/// location (two repos share a basename, so the merge will keep only one).
+fn is_id_collision(seen: &mut HashMap<String, String>, id: &str, loc: &str) -> bool {
+    match seen.get(id) {
+        Some(prev) => prev != loc,
+        None => {
+            seen.insert(id.to_string(), loc.to_string());
+            false
+        }
+    }
+}
+
 /// Parse a Cartfile.resolved. `github "repo" "version"` /
 /// `git "url" "version"` / `binary "url" "version"`. `github`/`git`
 /// origins carry `ecosystem: spm` + a `url`; `binary` and a local-path
@@ -823,6 +835,7 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
     };
     let line_re = cartfile_line_regex();
 
+    let mut seen_ids: HashMap<String, String> = HashMap::new();
     let mut out = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
@@ -915,8 +928,16 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
             }
             _ => (None, None),
         };
+        let id = make_dep_id("library", "", &name);
+        // A url-bearing collision is reported by the merge; a url-less one (a local path)
+        // would be dropped silently. The warning names the id only, never the raw path.
+        if url.is_none() && is_id_collision(&mut seen_ids, &id, &loc) {
+            tracing::warn!(
+                "ios-deps: Cartfile entries share the id {id} but are different repositories; keeping the first"
+            );
+        }
         out.push(DepEntry {
-            id: make_dep_id("library", "", &name),
+            id,
             group: String::new(),
             name,
             version,
@@ -1695,6 +1716,15 @@ mod tests {
         );
         assert_eq!(e.len(), 1);
         assert_eq!(e[0].id, "library::ok");
+    }
+
+    #[test]
+    fn id_collision_needs_a_different_location_for_a_seen_id() {
+        let mut seen = HashMap::new();
+        assert!(!is_id_collision(&mut seen, "library::Kit", "/a/Kit"));
+        assert!(!is_id_collision(&mut seen, "library::Kit", "/a/Kit")); // same repo twice
+        assert!(is_id_collision(&mut seen, "library::Kit", "/b/Kit"));
+        assert!(!is_id_collision(&mut seen, "library::Other", "/b/Other"));
     }
 
     #[test]
