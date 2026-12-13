@@ -23,6 +23,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   unredactable value drops that entry, and a name that is redacted (userinfo or query cut, scp rewritten to `ssh://host/org/repo`) gets a
   new dependency id once.
 
+### Fixed
+- **`xcode post-action` size check: a percent threshold is now inclusive at exact equality (#122).** The
+  gate compared a rounded float percentage, so 10000 -> 12900 bytes (28.999999999999996%) missed a 29%
+  gate. It now compares `delta * 100 >= threshold * base` in exact integer math on the threshold's decimal
+  form (up to 12 fractional digits), so fractional thresholds such as 0.27% and 1.0000006% are exact too.
+
 ## [0.9.0] - 2026-11-04
 
 ### Added
