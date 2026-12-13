@@ -246,7 +246,7 @@ pub async fn dispatch(
         endpoint,
         app_token,
         &super::env_map(),
-        RetryPolicy::default(),
+        size_check::advisory_policy(),
     )
     .await
 }

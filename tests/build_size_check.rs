@@ -212,7 +212,7 @@ async fn outage_is_skipped_by_default_and_fails_only_with_the_flag() {
     Mock::given(method("GET"))
         .and(path(BASELINE_PATH))
         .respond_with(ResponseTemplate::new(503))
-        .expect(4)
+        .expect(2)
         .mount(&server)
         .await;
     let (code, json, _) = run(&server.uri(), &strict, &[]).await;
