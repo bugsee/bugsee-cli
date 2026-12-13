@@ -811,6 +811,18 @@ fn redact_authority(scheme: Option<&str>, rest: &str, t: &str, start: usize) -> 
 
 // ─── Cartfile.resolved parser ───────────────────────────────────────
 
+/// Record `id -> redacted location`; true when `id` was already seen with a DIFFERENT
+/// location (two repos share a basename, so the merge will keep only one).
+fn is_id_collision(seen: &mut HashMap<String, String>, id: &str, loc: &str) -> bool {
+    match seen.get(id) {
+        Some(prev) => prev != loc,
+        None => {
+            seen.insert(id.to_string(), loc.to_string());
+            false
+        }
+    }
+}
+
 /// Parse a Cartfile.resolved. `github "repo" "version"` /
 /// `git "url" "version"` / `binary "url" "version"`. `github`/`git`
 /// origins carry `ecosystem: spm` + a `url`; `binary` and a local-path
@@ -823,6 +835,7 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
     };
     let line_re = cartfile_line_regex();
 
+    let mut seen_ids: HashMap<String, String> = HashMap::new();
     let mut out = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
@@ -833,7 +846,10 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
             continue;
         };
         let kind = captures.get(1).map(|m| m.as_str()).unwrap_or("");
-        let mut name = captures
+        if !matches!(kind, "github" | "git" | "binary") {
+            continue; // Carthage knows only these three; the Python agent skips the rest
+        }
+        let name = captures
             .get(2)
             .map(|m| m.as_str())
             .unwrap_or("")
@@ -847,8 +863,9 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
         // Keep the RAW value: `is_remote_origin` judges local-ness on it as well as
         // on the sanitised name (stripping a `user@` can leave a local path).
         let raw_name = name.clone();
-        match sanitize_dep_url(&name) {
-            Some(clean) => name = clean,
+        // `loc` is the redacted location; `name` is derived from it below.
+        let loc = match sanitize_dep_url(&name) {
+            Some(clean) => clean,
             None => {
                 // Not the raw line: it may hold a secret.
                 tracing::warn!(
@@ -856,37 +873,71 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
                 );
                 continue;
             }
-        }
+        };
         let version = captures.get(3).map(|m| m.as_str().to_string());
+        // `name` (hence `id`, the dedupe / build-over-build diff key) is the same as the
+        // BugseeAgent's: the last path segment of the redacted location, with `.git`
+        // stripped for `git`. A `github "owner/repo"` shorthand keeps `owner/repo`, and
+        // a `github "<full url>"` takes the last segment as is (agent behaviour).
+        let last_segment = |s: &str| {
+            s.trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .to_string()
+        };
+        let name = match kind {
+            "github" if !loc.contains("://") => loc.clone(),
+            "git" => {
+                let seg = last_segment(&loc);
+                seg.strip_suffix(".git").map(str::to_string).unwrap_or(seg)
+            }
+            _ => last_segment(&loc),
+        };
+        if name.is_empty() {
+            // `git ".../.git"` / `git "/"`: a nameless entry would put a bogus `library::`
+            // dependency in the graph (the Podfile.lock parser drops these too). The agent
+            // still emits it; see the CHANGELOG.
+            tracing::warn!("ios-deps: dropping a Cartfile entry with no derivable name");
+            continue;
+        }
         // github/git origins have a Git URL, so they ride OSV's URL-keyed
         // `SwiftURL` matching as `spm` (same as the agent, bar local paths). A `binary`
-        // origin has no Git URL: listed, never scanned. `name` is already
+        // origin has no Git URL: listed, never scanned. `loc` is already
         // credential-sanitised above, and the url is derived from it, so no
         // raw (secret-bearing) value ever reaches `url`.
         let (ecosystem, url) = match kind {
             // A full URL, not an owner that merely starts with "http"
             // (`httpswift/swifter`).
-            "github" if name.contains("://") => {
-                if is_remote_origin(&raw_name, &name) {
-                    (Some(ECOSYSTEM_SPM.to_string()), Some(name.clone()))
+            "github" if loc.contains("://") => {
+                if is_remote_origin(&raw_name, &loc) {
+                    (Some(ECOSYSTEM_SPM.to_string()), Some(loc.clone()))
                 } else {
                     (None, None) // `github "file:///x"`: a local URL, never scanned
                 }
             }
             "github" => (
                 Some(ECOSYSTEM_SPM.to_string()),
-                Some(format!("https://github.com/{name}")),
+                Some(format!("https://github.com/{loc}")),
             ),
             // A local-path remote has no registry to resolve it: list only.
             // Same remote rule as Package.resolved (`is_remote_origin`): a bare
             // `LocalRepo` / `host/path` is not one OSV could match either.
-            "git" if is_remote_origin(&raw_name, &name) => {
-                (Some(ECOSYSTEM_SPM.to_string()), Some(name.clone()))
+            "git" if is_remote_origin(&raw_name, &loc) => {
+                (Some(ECOSYSTEM_SPM.to_string()), Some(loc.clone()))
             }
             _ => (None, None),
         };
+        let id = make_dep_id("library", "", &name);
+        // A url-bearing collision is reported by the merge; a url-less one (a local path)
+        // would be dropped silently. The warning names the id only, never the raw path.
+        if url.is_none() && is_id_collision(&mut seen_ids, &id, &loc) {
+            tracing::warn!(
+                "ios-deps: Cartfile entries share the id {id} but are different repositories; keeping the first"
+            );
+        }
         out.push(DepEntry {
-            id: make_dep_id("library", "", &name),
+            id,
             group: String::new(),
             name,
             version,
@@ -1083,6 +1134,17 @@ pub fn merge_dep_entries(sources: Vec<Vec<DepEntry>>, max_entries: usize) -> (Ve
                     by_id.insert(entry.id.clone(), entry);
                 }
                 Some(prev) => {
+                    // Ids are bare names (Carthage: the repo basename), so two
+                    // different remotes can share one. The first stays; make the
+                    // dropped one visible instead of silently losing its scan.
+                    if let (Some(a), Some(b)) = (&prev.url, &entry.url) {
+                        if a != b {
+                            tracing::warn!(
+                                "ios-deps: dependencies share the id {} but have different urls; keeping the first",
+                                entry.id
+                            );
+                        }
+                    }
                     // Field-wise merge. Wholesale-replacing the
                     // existing record (the historic behaviour) loses
                     // first-seen `parents` / `direct` / `version`
@@ -1547,26 +1609,143 @@ mod tests {
         )
         .unwrap();
         let e = parse_cartfile_resolved(&p);
-        // ambiguous values are dropped whole; local paths with `@` stay distinct;
+        // ambiguous values are dropped whole; names are basenames;
         // scp / specifier / authority forms follow the spec classes
         let names: Vec<_> = e.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(
             names,
-            [
-                "/Users/me/lib@v2/Foo",
-                "/Users/me/other@v2/Foo",
-                "ssh://github.com/org/q.git",
-                "ssh://github.com/org/q.git",
-                "ssh://host/o/r",
-                "host:org/r.git",
-                "host:org/scp.git",
-                "https://host/org/repo.git",
-                "https://host/x.json"
-            ]
+            ["Foo", "Foo", "q", "q", "r", "r", "scp", "repo", "x.json"]
         );
         assert!(e
             .iter()
             .all(|d| !d.id.contains("tok") && !d.id.contains("SECRET")));
+        // The redacted url (not the name) carries the remote origin; local paths never emit one.
+        let urls: Vec<_> = e.iter().map(|d| d.url.as_deref()).collect();
+        assert_eq!(
+            urls,
+            [
+                None,
+                None,
+                Some("ssh://github.com/org/q.git"),
+                Some("ssh://github.com/org/q.git"),
+                Some("ssh://host/o/r"),
+                None,
+                None,
+                Some("https://host/org/repo.git"),
+                None
+            ]
+        );
+    }
+
+    fn cartfile(body: &str) -> Vec<DepEntry> {
+        let tmp = TempDir::new().unwrap();
+        let path = write_fixture(tmp.path(), "Cartfile.resolved", body);
+        parse_cartfile_resolved(&path)
+    }
+
+    fn by_name<'a>(e: &'a [DepEntry], name: &str) -> &'a DepEntry {
+        e.iter()
+            .find(|d| d.name == name)
+            .unwrap_or_else(|| panic!("no entry {name}"))
+    }
+
+    #[test]
+    fn cartfile_name_is_the_basename_like_the_python_agent() {
+        let e = cartfile(
+            "git \"https://example.com/org/private.git\" \"1.0\"\n\
+             git \"https://example.com/org/noext\" \"1.1\"\n\
+             git \"https://example.com/org/trail.git/\" \"1.2\"\n\
+             git \"git@host.com:org/scp.git\" \"1.3\"\n\
+             git \"/Users/me/Local.git\" \"1.4\"\n\
+             binary \"https://example.com/MyBin.json\" \"2.0\"\n\
+             binary \"https://example.com/Spec.git\" \"2.1\"\n\
+             github \"https://ghe.example.com/team/Internal.git\" \"3.0\"\n\
+             github \"ReactiveCocoa/ReactiveCocoa\" \"v2\"\n",
+        );
+        let ids: Vec<_> = e.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "library::private",
+                "library::noext",
+                "library::trail",
+                "library::scp",
+                "library::Local",
+                "library::MyBin.json",
+                "library::Spec.git", // binary: no `.git` stripping
+                // agent: a github full URL takes the last segment WITHOUT stripping `.git`
+                "library::Internal.git",
+                "library::ReactiveCocoa/ReactiveCocoa",
+            ]
+        );
+    }
+
+    #[test]
+    fn cartfile_url_and_ecosystem_follow_the_agent_and_the_spec() {
+        let e = cartfile(
+            "git \"https://u:tok@example.com/org/private.git?t=1\" \"1.0\"\n\
+             git \"/Users/alice/Local\" \"1.1\"\n\
+             git \"file:///Users/alice/Fork.git\" \"1.2\"\n\
+             github \"file:///Users/alice/Repo\" \"1.3\"\n\
+             github \"ReactiveCocoa/ReactiveCocoa\" \"v2\"\n\
+             binary \"https://example.com/MyBin.json\" \"2.0\"\n",
+        );
+        let p = by_name(&e, "private");
+        assert_eq!(
+            p.url.as_deref(),
+            Some("https://example.com/org/private.git")
+        );
+        assert_eq!(p.ecosystem.as_deref(), Some("spm"));
+        for n in ["Local", "Fork", "Repo", "MyBin.json"] {
+            let d = by_name(&e, n);
+            assert!(d.url.is_none() && d.ecosystem.is_none(), "{n}");
+        }
+        let r = by_name(&e, "ReactiveCocoa/ReactiveCocoa");
+        assert_eq!(
+            r.url.as_deref(),
+            Some("https://github.com/ReactiveCocoa/ReactiveCocoa")
+        );
+        assert_eq!(r.ecosystem.as_deref(), Some("spm"));
+    }
+
+    #[test]
+    fn cartfile_entry_without_a_derivable_name_is_dropped() {
+        let e = cartfile(
+            "git \"https://h/o/.git\" \"1\"\ngit \"/\" \"1\"\ngit \".git\" \"1\"\n\
+             git \"https://h/o/ok.git\" \"1\"\n",
+        );
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].id, "library::ok");
+    }
+
+    #[test]
+    fn id_collision_needs_a_different_location_for_a_seen_id() {
+        let mut seen = HashMap::new();
+        assert!(!is_id_collision(&mut seen, "library::Kit", "/a/Kit"));
+        assert!(!is_id_collision(&mut seen, "library::Kit", "/a/Kit")); // same repo twice
+        assert!(is_id_collision(&mut seen, "library::Kit", "/b/Kit"));
+        assert!(!is_id_collision(&mut seen, "library::Other", "/b/Other"));
+    }
+
+    #[test]
+    fn same_basename_different_remotes_keep_the_first_after_merge() {
+        let e = cartfile(
+            "git \"https://a.com/x/Kit.git\" \"1\"\ngit \"https://b.com/y/Kit.git\" \"2\"\n",
+        );
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0].id, e[1].id);
+        let (m, _) = merge_dep_entries(vec![e], 100);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].url.as_deref(), Some("https://a.com/x/Kit.git"));
+        assert_eq!(m[0].version.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn cartfile_unknown_kind_is_skipped_like_the_agent() {
+        let e =
+            cartfile("hg \"https://example.com/x\" \"1\"\ngit \"https://example.com/y\" \"1\"\n");
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].name, "y");
     }
 
     #[test]
@@ -1825,7 +2004,8 @@ mod tests {
             .map(|e| (e.name.as_str(), e.version.as_deref().unwrap_or("")))
             .collect();
         assert_eq!(names["ReactiveCocoa/ReactiveCocoa"], "v2.3.1");
-        assert_eq!(names["https://example.com/private.git"], "1.0.0");
+        assert_eq!(names["private"], "1.0.0");
+        assert_eq!(names["MyBin.json"], "1.0.0");
         // All Carthage entries direct.
         assert!(entries.iter().all(|e| e.direct));
     }
@@ -2907,13 +3087,13 @@ mod tests {
                 d.name
             );
         }
-        let ok = e.iter().find(|d| d.name.ends_with("ok.git")).unwrap();
+        let ok = e.iter().find(|d| d.name == "ok").unwrap();
         assert_eq!(ok.url.as_deref(), Some("https://host/org/ok.git"));
         assert_eq!(ok.ecosystem.as_deref(), Some("spm"));
     }
 
     #[test]
-    fn cartfile_local_paths_with_at_stay_distinct_and_unscanned() {
+    fn cartfile_local_paths_with_at_are_unscanned_and_urlless() {
         let tmp = TempDir::new().unwrap();
         let path = write_fixture(
             tmp.path(),
@@ -2924,9 +3104,11 @@ mod tests {
         );
         let e = parse_cartfile_resolved(&path);
         assert_eq!(e.len(), 3);
-        assert_ne!(e[0].id, e[1].id);
-        assert_eq!(e[0].name, "/Users/me/lib@v2/Foo");
-        assert_eq!(e[1].name, "/Users/me/other@v2/Foo");
+        // Basename names, as the agent: two local repos sharing a basename share an id
+        // (the merge keeps one). Neither side splits on `\\`, so a Windows path stays whole in
+        // `name` (as the agent); only `url` is withheld for a local source.
+        let names: Vec<_> = e.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["Foo", "Foo", "C:\\\\dev\\\\lib"]);
         for d in &e {
             assert_eq!((&d.ecosystem, &d.url), (&None, &None), "{}", d.name);
         }
