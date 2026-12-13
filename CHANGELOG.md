@@ -10,19 +10,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`ios-deps` no longer sends credentials embedded in a Swift package URL ([#113]).** The
   `url` of an SPM dependency (`Package.resolved` `location` / `repositoryURL`) was copied
   verbatim into `dependencies.json`, so a private-package pin such as
-  `https://<token>@host/org/repo.git` reached the backend. It is now stripped of userinfo, query
-  and fragment (scheme, host, port and path are kept, so OSV `SwiftURL` lookups are unaffected).
-  scp-style `git@host:org/repo` is normalised to `ssh://host/org/repo` (no `user@` emitted).
-  The rule is the build-info contract's (`sdk/build-info/dependencies.md`): on the original string,
-  an `@` after the first slash (a path such as `/org/pkg@1.0.git`, an unencoded `/` in a password,
-  or a query such as `?email=a@b`) or after a `#`/`?` before it is ambiguous, so the `url` is
-  omitted, never guessed; otherwise the fragment, the query and the userinfo (up to the last `@`
-  in the authority) are cut (a scheme-less `tok@host/x` becomes `host/x`). A Cartfile `git "<url>"` / `binary "<url>"` line, whose URL becomes
-  the dependency `name`/`id`, is sanitised the same way when it contains `:`, `@`, `?` or `#`
-  (an unsanitisable value drops that entry rather than risk a partial secret; a `user@host:org/repo`
-  name becomes `ssh://host/org/repo` and shows as a new dependency id once). A local path (`/abs`, `./rel`, `~/x`,
-  `C:/x`, `C:\x`) only has its query and fragment cut, so `/Users/me/lib@v2/Foo` and
-  `/Users/me/other@v2/Foo` stay distinct.
+  `https://<token>@host/org/repo.git` reached the backend. It is now redacted with the build-info
+  contract's URL-redaction algorithm (`sdk/build-info/dependencies.md`, the same rule in every
+  producer): userinfo, query and fragment are dropped and scheme, host, port and path are kept
+  (so OSV `SwiftURL` lookups are unaffected); an scp-style `git@host:org/repo` becomes
+  `ssh://host/org/repo`; local paths and package specifiers (`github:acme/lib`) only lose query
+  and fragment. Anything ambiguous (an `@` after the first slash, such as `/org/pkg@1.0.git`; a
+  `?`/`#`/`\` inside a credential; an encoded `@`, `%40`; a control character) is omitted, never
+  guessed: the entry stays, without `url`, and a warning names the package. A Cartfile
+  `git "<url>"` / `binary "<url>"` line, whose URL becomes the dependency `name`/`id`, goes through
+  the same redaction when it contains `:`, `@`, `?` or `#`; an unredactable value drops that
+  entry, and a `user@host:org/repo` name becomes `ssh://host/org/repo` (a one-time new id).
 
 ## [0.9.0] - 2026-11-04
 
