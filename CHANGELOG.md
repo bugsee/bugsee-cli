@@ -9,7 +9,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 - **`xcode post-action` size check: a percent threshold is now inclusive at exact equality (#122).** The
   gate compared a rounded float percentage, so 10000 -> 12900 bytes (28.999999999999996%) missed a 29%
-  gate. It now compares `delta * 100 >= threshold * base`, as the JS plugin does.
+  gate. It now compares `delta * 100 >= threshold * base` in exact integer math (threshold scaled to
+  millionths of a percent), so fractional thresholds such as 0.27% are exact too.
 
 ## [0.9.0] - 2026-11-04
 

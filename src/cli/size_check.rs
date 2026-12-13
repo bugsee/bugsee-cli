@@ -145,13 +145,19 @@ pub fn format_pct(p: f64) -> String {
     }
 }
 
-/// Inclusive percent gate: `delta_bytes * 100 >= pct * baseline`. Comparing the
-/// derived `delta / base * 100` rounds (29% of 10000 -> 12900 gives
-/// 28.999999999999996), so a delta exactly at the threshold would miss. Both
-/// products are exact in f64 for integral thresholds and sizes below 2^53, and
-/// this is the same expression the JS plugin uses, so all producers agree.
+/// Inclusive percent gate: `delta_bytes * 100 >= pct * baseline`, evaluated in
+/// exact integer math. Comparing the derived `delta / base * 100` rounds (29% of
+/// 10000 -> 12900 gives 28.999999999999996), and so does an f64 product for a
+/// fractional threshold (0.27 * 1640000 = 442800.00000000006). The threshold is
+/// therefore scaled to millionths of a percent (rounded, so 0.27 -> 270000) and
+/// both sides are compared as u128. Precision finer than 1e-6 % is ignored;
+/// absurdly large thresholds saturate and simply never trigger.
 fn reaches_pct(delta_bytes: i64, baseline_size: u64, pct: f64) -> bool {
-    delta_bytes as f64 * 100.0 >= pct * baseline_size as f64
+    const SCALE: f64 = 1_000_000.0;
+    let scaled_pct = (pct * SCALE).round() as u128; // saturating cast
+    let lhs = (delta_bytes as u128).saturating_mul(100 * SCALE as u128);
+    let rhs = scaled_pct.saturating_mul(baseline_size as u128);
+    lhs >= rhs
 }
 
 /// Pure threshold evaluation. Returns `(verdict, triggered_by, delta_bytes,
@@ -503,6 +509,30 @@ mod tests {
         assert_eq!(evaluate(12900, 10000, &t).0, Verdict::Fail);
         assert_eq!(evaluate(12899, 10000, &t).0, Verdict::Pass);
         assert_eq!(evaluate(12901, 10000, &t).0, Verdict::Fail);
+    }
+
+    #[test]
+    fn fractional_pct_exact_boundary_is_inclusive() {
+        // f64 product 0.27 * 1640000 = 442800.00000000006 would miss delta 4428.
+        let t = thresholds(Some(0.27), None);
+        assert_eq!(evaluate(1_644_428, 1_640_000, &t).0, Verdict::Fail);
+        assert_eq!(evaluate(1_644_427, 1_640_000, &t).0, Verdict::Pass);
+        assert_eq!(evaluate(1_644_429, 1_640_000, &t).0, Verdict::Fail);
+    }
+
+    #[test]
+    fn fractional_pct_whose_scaled_value_is_just_below_an_integer() {
+        // 2.01 * 1e6 = 2009999.9999999998 in f64; truncating would gate at 2.009999%.
+        let t = thresholds(Some(2.01), None);
+        let base = 1_000_000_000;
+        assert_eq!(evaluate(base + 20_100_000, base, &t).0, Verdict::Fail);
+        assert_eq!(evaluate(base + 20_099_999, base, &t).0, Verdict::Pass);
+    }
+
+    #[test]
+    fn huge_pct_threshold_never_triggers_and_does_not_overflow() {
+        let t = thresholds(Some(1e300), None);
+        assert_eq!(evaluate(u64::MAX, 1, &t).0, Verdict::Pass);
     }
 
     #[test]
