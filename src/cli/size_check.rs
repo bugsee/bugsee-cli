@@ -501,14 +501,15 @@ pub async fn prepare(
         app_token,
         package_id,
         build_configuration,
-        post_action_policy(),
+        advisory_policy(),
     )
     .await
 }
 
-/// Two attempts, not the default four: a foreground archive must not wait
-/// minutes on an unreachable host for an advisory check.
-fn post_action_policy() -> RetryPolicy {
+/// Two attempts, not the default four: an advisory check must not stall a
+/// build for minutes on a hung or black-holed host (each attempt can take up
+/// to the 120 s request timeout). Shared by `xcode post-action` and `build`.
+pub fn advisory_policy() -> RetryPolicy {
     RetryPolicy {
         max_attempts: 2,
         ..RetryPolicy::default()
@@ -856,8 +857,8 @@ mod tests {
     }
 
     #[test]
-    fn post_action_retries_twice_not_the_default_four() {
-        assert_eq!(post_action_policy().max_attempts, 2);
+    fn advisory_check_retries_twice_not_the_default_four() {
+        assert_eq!(advisory_policy().max_attempts, 2);
     }
 
     #[test]
