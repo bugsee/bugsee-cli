@@ -130,7 +130,8 @@ pub enum UploadCommand {
 
         /// Print a machine-readable outcome on stdout (one JSON object) instead of the bare build id:
         /// `{"build_registered":bool,"build_id":str|null,"sidecar_failures":[{"sidecar","reason"}],
-        /// "dry_run":bool}`. A sidecar (deps/timings) failure after a successful registration still
+        /// "dry_run":bool}` (`sidecar` is `"dependencies"` or `"timings"`; printed only on exit 0 -- on any
+        /// error stdout is empty). A sidecar (deps/timings) failure after a successful registration still
         /// exits 0 -- the build IS registered -- and is listed here, so a caller never has to parse
         /// stderr nor retry (a second registration POST can double-register).
         #[arg(long)]

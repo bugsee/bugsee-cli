@@ -286,10 +286,19 @@ async fn upload_build_json_reports_registered_build_with_a_failed_sidecar() {
     .await
     .unwrap();
     assert!(out.status.success(), "exit 0: {:?}", out);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("build registered"),
+        "the stderr line older callers grep for stays"
+    );
     let v: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("stdout is one JSON object");
     assert_eq!(v["build_registered"], true);
     assert_eq!(v["build_id"], "b-json");
+    assert_eq!(v["sidecar_failures"].as_array().unwrap().len(), 1);
     assert_eq!(v["sidecar_failures"][0]["sidecar"], "timings");
+    assert!(!v["sidecar_failures"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .is_empty());
     assert_eq!(v["dry_run"], false);
 }

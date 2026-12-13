@@ -161,8 +161,8 @@ pub struct DepEntry {
     /// Carthage entry, a local-path Carthage `git` remote, an `otool`
     /// vendored framework, a `Package.resolved` pin with no remote url:
     /// local-package, registry or unsanitisable). Same values as the Python
-    /// agent's `_dep_entry`, except those local / url-less cases, which the
-    /// agent still tags `spm`.
+    /// agent's `_dep_entry` (which, since bugsee-cocoa #368, leaves those
+    /// local / url-less cases unset too).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ecosystem: Option<String>,
 }
@@ -897,7 +897,7 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
         if name.is_empty() {
             // `git ".../.git"` / `git "/"`: a nameless entry would put a bogus `library::`
             // dependency in the graph (the Podfile.lock parser drops these too). The Python
-            // agent dropped them as well (bugsee-cocoa #368), so the two now agree.
+            // agent now drops them as well (bugsee-cocoa #368), so the two agree.
             tracing::warn!("ios-deps: dropping a Cartfile entry with no derivable name");
             continue;
         }
