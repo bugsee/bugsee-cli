@@ -43,7 +43,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   "https://h/org/Foo.git"` is `library::Foo`, `binary ".../Bin.json"` is `library::Bin.json`, a
   `github "owner/repo"` shorthand keeps `owner/repo`. The remote `url` (redacted; never for a local
   path or `file:` url) and `spm` ecosystem are unchanged; `binary` has neither. Lines of any other
-  kind are skipped, as the agent does. Two local repos with the same basename now share an `id`.
+  kind are skipped, as the agent does. Two repos with the same basename now share an `id` (the first is kept and a warning is logged). An entry with no derivable name (`.../.git`, `/`) is dropped with a warning; the agent still emits it as `library::`.
 - **`xcode post-action` size check: a percent threshold is now inclusive at exact equality (#122).** The
   gate compared a rounded float percentage, so 10000 -> 12900 bytes (28.999999999999996%) missed a 29%
   gate. It now compares `delta * 100 >= threshold * base` in exact integer math on the threshold's decimal

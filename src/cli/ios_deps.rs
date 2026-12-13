@@ -881,6 +881,13 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
             }
             _ => last_segment(&loc),
         };
+        if name.is_empty() {
+            // `git ".../.git"` / `git "/"`: a nameless entry would put a bogus `library::`
+            // dependency in the graph (the Podfile.lock parser drops these too). The agent
+            // still emits it; see the CHANGELOG.
+            tracing::warn!("ios-deps: dropping a Cartfile entry with no derivable name");
+            continue;
+        }
         // github/git origins have a Git URL, so they ride OSV's URL-keyed
         // `SwiftURL` matching as `spm` (same as the agent, bar local paths). A `binary`
         // origin has no Git URL: listed, never scanned. `loc` is already
@@ -1106,6 +1113,17 @@ pub fn merge_dep_entries(sources: Vec<Vec<DepEntry>>, max_entries: usize) -> (Ve
                     by_id.insert(entry.id.clone(), entry);
                 }
                 Some(prev) => {
+                    // Ids are bare names (Carthage: the repo basename), so two
+                    // different remotes can share one. The first stays; make the
+                    // dropped one visible instead of silently losing its scan.
+                    if let (Some(a), Some(b)) = (&prev.url, &entry.url) {
+                        if a != b {
+                            tracing::warn!(
+                                "ios-deps: dependencies share the id {} but have different urls; keeping the first",
+                                entry.id
+                            );
+                        }
+                    }
                     // Field-wise merge. Wholesale-replacing the
                     // existing record (the historic behaviour) loses
                     // first-seen `parents` / `direct` / `version`
@@ -1667,6 +1685,29 @@ mod tests {
             Some("https://github.com/ReactiveCocoa/ReactiveCocoa")
         );
         assert_eq!(r.ecosystem.as_deref(), Some("spm"));
+    }
+
+    #[test]
+    fn cartfile_entry_without_a_derivable_name_is_dropped() {
+        let e = cartfile(
+            "git \"https://h/o/.git\" \"1\"\ngit \"/\" \"1\"\ngit \".git\" \"1\"\n\
+             git \"https://h/o/ok.git\" \"1\"\n",
+        );
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].id, "library::ok");
+    }
+
+    #[test]
+    fn same_basename_different_remotes_keep_the_first_after_merge() {
+        let e = cartfile(
+            "git \"https://a.com/x/Kit.git\" \"1\"\ngit \"https://b.com/y/Kit.git\" \"2\"\n",
+        );
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0].id, e[1].id);
+        let (m, _) = merge_dep_entries(vec![e], 100);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].url.as_deref(), Some("https://a.com/x/Kit.git"));
+        assert_eq!(m[0].version.as_deref(), Some("1"));
     }
 
     #[test]
