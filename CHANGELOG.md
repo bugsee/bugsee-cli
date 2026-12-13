@@ -18,16 +18,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   when given. `xcode post-action`'s own baseline lookup now also retries (2 attempts, shared with `build`). **New capability: an integrator
   must raise its minimum CLI version to the release containing it.**
 
-### Fixed
-- **`ios-deps`: Carthage `git`/`binary` entries use the repo basename as `name`/`id` (#117, #130).**
-  `name` (so `id`, the dedupe and build-over-build diff key) was the whole redacted url, so the same
-  `Cartfile.resolved` produced different entries with and without the CLI. It is now the last path
-  segment of the redacted location (`.git` stripped for `git`), exactly as the Python agent: `git
-  "https://h/org/Foo.git"` is `library::Foo`, `binary ".../Bin.json"` is `library::Bin.json`, a
-  `github "owner/repo"` shorthand keeps `owner/repo`. The remote `url` (redacted; never for a local
-  path or `file:` url) and `spm` ecosystem are unchanged; `binary` has neither. Lines of any other
-  kind are skipped, as the agent does. Two local repos with the same basename now share an `id`.
-
 ### Security
 - **`ios-deps` no longer sends credentials embedded in a Swift package URL ([#113]).** The
   `url` of an SPM dependency (`Package.resolved` `location` / `repositoryURL`) was copied
@@ -46,6 +36,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   new dependency id once.
 
 ### Fixed
+- **`ios-deps`: Carthage `git`/`binary` entries use the repo basename as `name`/`id` ([#117], [#130]).**
+  `name` (so `id`, the dedupe and build-over-build diff key) was the whole redacted url, so the same
+  `Cartfile.resolved` produced different entries with and without the CLI. It is now the last path
+  segment of the redacted location (`.git` stripped for `git`), exactly as the Python agent: `git
+  "https://h/org/Foo.git"` is `library::Foo`, `binary ".../Bin.json"` is `library::Bin.json`, a
+  `github "owner/repo"` shorthand keeps `owner/repo`. The remote `url` (redacted; never for a local
+  path or `file:` url) and `spm` ecosystem are unchanged; `binary` has neither. Lines of any other
+  kind are skipped, as the agent does. Two local repos with the same basename now share an `id`.
 - **`xcode post-action` size check: a percent threshold is now inclusive at exact equality (#122).** The
   gate compared a rounded float percentage, so 10000 -> 12900 bytes (28.999999999999996%) missed a 29%
   gate. It now compares `delta * 100 >= threshold * base` in exact integer math on the threshold's decimal
@@ -120,6 +118,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 [#103]: https://github.com/bugsee/bugsee-cli/pull/103
 [#111]: https://github.com/bugsee/bugsee-cli/issues/111
 [#113]: https://github.com/bugsee/bugsee-cli/issues/113
+[#117]: https://github.com/bugsee/bugsee-cli/issues/117
+[#130]: https://github.com/bugsee/bugsee-cli/issues/130
 
 ## [0.8.2] - 2026-10-30
 

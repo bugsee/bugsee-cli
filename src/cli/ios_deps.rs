@@ -1570,7 +1570,7 @@ mod tests {
         )
         .unwrap();
         let e = parse_cartfile_resolved(&p);
-        // ambiguous values are dropped whole; local paths with `@` stay distinct;
+        // ambiguous values are dropped whole; names are basenames;
         // scp / specifier / authority forms follow the spec classes
         let names: Vec<_> = e.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(
@@ -3034,7 +3034,8 @@ mod tests {
         let e = parse_cartfile_resolved(&path);
         assert_eq!(e.len(), 3);
         // Basename names, as the agent: two local repos sharing a basename share an id
-        // (the merge keeps one); the full path never reaches `name`/`id`.
+        // (the merge keeps one). Neither side splits on `\\`, so a Windows path stays whole in
+        // `name` (as the agent); only `url` is withheld for a local source.
         let names: Vec<_> = e.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["Foo", "Foo", "C:\\\\dev\\\\lib"]);
         for d in &e {
