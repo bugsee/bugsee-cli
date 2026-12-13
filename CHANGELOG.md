@@ -16,11 +16,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (so OSV `SwiftURL` lookups are unaffected); an scp-style `git@host:org/repo` becomes
   `ssh://host/org/repo`; local paths and package specifiers (`github:acme/lib`) only lose query
   and fragment. Anything ambiguous (an `@` after the first slash, such as `/org/pkg@1.0.git`; a
-  `?`/`#`/`\` inside a credential; an encoded `@`, `%40`; a control character) is omitted, never
+  `?`/`#`/`\` inside a URL credential; an encoded `@`, `%40`; a control character) is omitted, never
   guessed: the entry stays, without `url`, and a warning names the package. A Cartfile
   `git "<url>"` / `binary "<url>"` line, whose URL becomes the dependency `name`/`id`, goes through
   the same redaction when it contains `:`, `@`, `?` or `#`; an unredactable value drops that
-  entry, and a `user@host:org/repo` name becomes `ssh://host/org/repo` (a one-time new id).
+  entry, and a name that is redacted (userinfo or query cut, scp rewritten to `ssh://host/org/repo`) gets a
+  new dependency id once.
 
 ## [0.9.0] - 2026-11-04
 

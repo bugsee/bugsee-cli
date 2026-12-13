@@ -1312,7 +1312,7 @@ mod tests {
             san("https://h/x%41y%25").as_deref(),
             Some("https://h/x%41y%25")
         );
-        // Step 4: empty or `:`-leading authority is omitted; file is exempt.
+        // Step 2.4: empty or `:`-leading authority is omitted; file is exempt.
         assert_eq!(san("https://:8080/x"), None);
         assert_eq!(san("https://u@/x"), None);
         assert_eq!(san("https://"), None);
