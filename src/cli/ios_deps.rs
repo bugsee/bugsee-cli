@@ -680,7 +680,7 @@ fn is_specifier(t: &str) -> bool {
     if !t.contains('@') {
         return true; // (b)
     }
-    // (a): a known prefix, a single `:`, no `%40`, and no `@` for git hosts.
+    // (a), reached only when the text holds an `@`: a known prefix, a single `:`, no `%40`, and not a git host.
     let Some((prefix, after)) = t.split_once(':') else {
         return false;
     };
@@ -688,10 +688,10 @@ fn is_specifier(t: &str) -> bool {
         return false;
     }
     let after = cut_fragment_query(after);
+    // Git-host shorthands: no `@` anywhere in the WHOLE original text (not
+    // just after the `?`/`#` cut), so `github:SECRET?@host` is not one.
     let git_host = matches!(prefix, "github" | "gitlab" | "bitbucket" | "gist");
-    !after.contains(':')
-        && !after.to_ascii_lowercase().contains("%40")
-        && !(git_host && after.contains('@'))
+    !after.contains(':') && !after.to_ascii_lowercase().contains("%40") && !git_host
 }
 
 /// URL (`scheme` set, `rest` after `://`) and authority form (`rest == t`).
@@ -1157,7 +1157,7 @@ mod tests {
     }
 
     /// The conformance vectors of `sdk/build-info/dependencies.md` "URL redaction"
-    /// (bugsee/specs docs/build-info-contract @ 2468d02), verbatim.
+    /// (bugsee/specs docs/build-info-contract @ 2468d02, plus the git-host whole-text clarification), verbatim.
     /// `None` = the `url` is omitted.
     #[test]
     fn sanitize_spec_conformance_vectors() {
@@ -1268,8 +1268,11 @@ mod tests {
                 Some("patch:lodash@npm%3A4.17.21"),
             ),
             ("localhost:8080?t=1", Some("localhost:8080")),
+            // git-host shorthands: the no-`@` test runs on the WHOLE text
+            ("github:SECRET?@host:8080", None),
+            ("gist:abc#x@y", None),
         ];
-        assert_eq!(v.len(), 66);
+        assert_eq!(v.len(), 68);
         for (input, want) in v {
             assert_eq!(san(input).as_deref(), *want, "{input:?}");
         }
