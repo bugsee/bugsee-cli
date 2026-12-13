@@ -41,7 +41,14 @@ async fn run(server_uri: &str, args: &[&str], envs: &[(&str, &str)]) -> (i32, Va
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
         (
             out.status.code().expect("exit code"),
-            serde_json::from_str(&stdout).unwrap_or(Value::Null),
+            // Empty stdout is `Null`; anything else MUST be valid JSON (a stray
+            // diagnostic or a literal `null` must not pass as "empty").
+            if stdout.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_str(&stdout)
+                    .unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {stdout:?}"))
+            },
             String::from_utf8_lossy(&out.stderr).to_string(),
         )
     })

@@ -426,10 +426,10 @@ pub async fn lookup_baseline(
     // whatever the status, in both the top-level and the enveloped position.
     let error_type = parsed
         .as_ref()
-        .and_then(|p| p.get("error"))
-        .or_else(|| result.and_then(|r| r.get("error")))
-        // `"error": null` on a success is "no error" (as `Option` elsewhere).
-        .filter(|e| !e.is_null())
+        // `"error": null` is "no error" (as `Option` elsewhere), and must not
+        // mask a real error in the other position, so filter each separately.
+        .and_then(|p| p.get("error").filter(|e| !e.is_null()))
+        .or_else(|| result.and_then(|r| r.get("error").filter(|e| !e.is_null())))
         .map(|e| e.get("type").and_then(Value::as_str).unwrap_or("unknown"));
     if !status.is_success() || error_type.is_some() {
         let kind = error_type;
@@ -899,6 +899,30 @@ mod tests {
         };
         let l = lookup_baseline(&server.uri(), "TKN", &q, RetryPolicy::none()).await;
         assert!(matches!(l, Lookup::Response { build: Some(_) }), "{l:?}");
+    }
+
+    #[tokio::test]
+    async fn a_null_top_level_error_does_not_mask_a_nested_one() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/apps/TKN/builds/baseline"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": false, "error": null,
+                "result": { "error": { "type": "ApplicationNotFoundError" } }
+            })))
+            .mount(&server)
+            .await;
+        let q = BaselineQuery {
+            package_id: "p",
+            format: "js",
+            build_configuration: "",
+            exclude_uuid: None,
+        };
+        let l = lookup_baseline(&server.uri(), "TKN", &q, RetryPolicy::none()).await;
+        assert!(
+            matches!(l, Lookup::Unavailable(Error::AppTokenRejected)),
+            "{l:?}"
+        );
     }
 
     #[tokio::test]
