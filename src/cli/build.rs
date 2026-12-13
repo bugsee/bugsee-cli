@@ -61,7 +61,7 @@ Exit codes:
   0   baseline printed, none exists, or the server was unreachable (default)
   20  invalid input (missing --app-token / --package-id / --format)
   21  with --fail-on-error: app token rejected
-  30  with --fail-on-error: server error (non-2xx / malformed answer)
+  30  with --fail-on-error: server error (non-2xx, an error body or a malformed answer)
   31  with --fail-on-error: network failure after retries
 
 The HTTP stack honours HTTP_PROXY / HTTPS_PROXY / NO_PROXY and retries 408,
@@ -93,7 +93,7 @@ Exit codes:
   20  invalid input (missing --app-token / --package-id / --format,
       --artifact-size missing or zero, malformed threshold flag)
   21  with --fail-on-error: app token rejected
-  30  with --fail-on-error: server error (non-2xx / malformed answer)
+  30  with --fail-on-error: server error (non-2xx, an error body or a malformed answer)
   31  with --fail-on-error: network failure after retries
 
 The HTTP stack honours HTTP_PROXY / HTTPS_PROXY / NO_PROXY and retries 408,

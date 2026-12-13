@@ -360,7 +360,7 @@ impl Baseline {
         let artifact_size = build.get("artifact_size").and_then(Value::as_f64)?;
         // Positive whole number that fits an i64 (the delta math is signed): a
         // fractional or absurd server value is "no usable baseline", not a gate.
-        if artifact_size < 1.0 || artifact_size >= i64::MAX as f64 {
+        if artifact_size < 1.0 || artifact_size.fract() != 0.0 || artifact_size >= i64::MAX as f64 {
             return None;
         }
         let str_field = |k: &str| {
@@ -861,12 +861,54 @@ mod tests {
         assert_eq!(advisory_policy().max_attempts, 2);
     }
 
+    #[tokio::test]
+    async fn prepare_makes_exactly_two_attempts_against_a_failing_server() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/apps/TKN/builds/baseline"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let env = env_of(&[
+            ("BUGSEE_SIZE_CHECK_ENABLED", "1"),
+            ("BUGSEE_SIZE_CHECK_FAIL_PCT", "10"),
+        ]);
+        let p = prepare(&env, &server.uri(), "TKN", Some("com.x"), "Release").await;
+        assert!(p.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_error_nested_in_the_result_envelope_is_detected() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/apps/TKN/builds/baseline"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": false,
+                "result": { "error": { "type": "ApplicationNotFoundError" } }
+            })))
+            .mount(&server)
+            .await;
+        let q = BaselineQuery {
+            package_id: "p",
+            format: "js",
+            build_configuration: "",
+            exclude_uuid: None,
+        };
+        let l = lookup_baseline(&server.uri(), "TKN", &q, RetryPolicy::none()).await;
+        assert!(
+            matches!(l, Lookup::Unavailable(Error::AppTokenRejected)),
+            "{l:?}"
+        );
+    }
+
     #[test]
     fn baseline_size_must_be_a_positive_whole_number_that_fits_i64() {
         let size =
             |v: serde_json::Value| Baseline::from_build(&serde_json::json!({ "artifact_size": v }));
         assert_eq!(size(serde_json::json!(1000)).unwrap().artifact_size, 1000);
         assert!(size(serde_json::json!(0.5)).is_none());
+        assert!(size(serde_json::json!(1000.5)).is_none());
         assert!(size(serde_json::json!(0)).is_none());
         assert!(size(serde_json::json!(1e19)).is_none());
         assert!(size(serde_json::json!("12")).is_none());
