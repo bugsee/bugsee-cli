@@ -384,3 +384,73 @@ async fn upload_build_json_prints_nothing_when_registration_fails() {
         String::from_utf8_lossy(&out.stdout)
     );
 }
+
+/// A realistic S3 `SignatureDoesNotMatch` body echoes the presigned query and signing inputs. None of
+/// it may reach stdout (the `--json` error) or stderr.
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_build_json_never_echoes_credentials_from_a_storage_error_body() {
+    let body = "<?xml version=\"1.0\"?><Error><Code>SignatureDoesNotMatch</Code>\
+<Message>The request signature we calculated does not match the signature you provided.</Message>\
+<AWSAccessKeyId>ASIAEXAMPLEKEYID123</AWSAccessKeyId>\
+<StringToSign>AWS4-HMAC-SHA256 abc123stringtosign</StringToSign>\
+<SignatureProvided>deadbeefsignature</SignatureProvided>\
+<CanonicalRequest>PUT /k X-Amz-Credential=ASIAEXAMPLEKEYID123&amp;X-Amz-Security-Token=SECRETTOKENVALUE\
+&amp;X-Amz-Signature=deadbeefsignature</CanonicalRequest></Error>";
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "result": { "build_id": "b-sig", "endpoint": format!("{}/art", server.uri()) }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(wm_path("/art"))
+        .respond_with(ResponseTemplate::new(403).set_body_string(body))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = write(tmp.path(), "p.json", r#"{"uuid":"abc"}"#);
+    let artifact = write(tmp.path(), "app.apk", "bytes");
+    let uri = server.uri();
+    let out = tokio::task::spawn_blocking(move || {
+        cli()
+            .env("RUST_LOG", "bugsee_cli=debug")
+            .args([
+                "--app-token",
+                "TKN",
+                "--endpoint",
+                &uri,
+                "upload",
+                "build",
+                "--payload-json",
+                &payload,
+                "--artifact",
+                &artifact,
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let err = v["error"].as_str().unwrap();
+    assert!(
+        err.contains("403") && err.contains("SignatureDoesNotMatch"),
+        "{err}"
+    );
+    for leak in [
+        "ASIAEXAMPLE",
+        "SECRETTOKEN",
+        "deadbeef",
+        "X-Amz",
+        "abc123stringtosign",
+    ] {
+        assert!(!stdout.contains(leak), "{leak} leaked to stdout: {stdout}");
+        assert!(!stderr.contains(leak), "{leak} leaked to stderr: {stderr}");
+    }
+}

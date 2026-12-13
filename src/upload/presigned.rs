@@ -317,7 +317,7 @@ pub async fn put_payload(
         let body = put_resp.text().await.unwrap_or_default();
         return Err(Error::UploadServer {
             status: put_status.as_u16(),
-            message: http::truncate_for_log(&body, 512),
+            message: http::storage_error_message(&body),
         });
     }
 

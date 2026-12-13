@@ -163,7 +163,7 @@ pub async fn run(params: Params<'_>, policy: RetryPolicy) -> Result<Outcome> {
         let text = put.text().await.unwrap_or_default();
         return Err(Error::UploadServer {
             status: put_status.as_u16(),
-            message: http::truncate_for_log(&text, 512),
+            message: http::storage_error_message(&text),
         });
     }
 

@@ -313,7 +313,7 @@ async fn put_chunk(
         let text = resp.text().await.unwrap_or_default();
         return Err(Error::UploadServer {
             status: s,
-            message: http::truncate_for_log(&text, 512),
+            message: http::storage_error_message(&text),
         });
     }
     Ok(())

@@ -264,6 +264,36 @@ pub fn truncate_for_log(s: &str, max: usize) -> String {
     format!("{}…", &s[..end])
 }
 
+/// What a failed PUT to object storage may say about itself. An S3 error body (for example
+/// `SignatureDoesNotMatch`) echoes the `CanonicalRequest`, `StringToSign`, `AWSAccessKeyId` and the
+/// presigned query (`X-Amz-Credential`, `X-Amz-Security-Token`, `X-Amz-Signature`), so the body is
+/// NEVER passed through. Only the parsed `<Code>` (a bare identifier) and, when it carries no request
+/// data, the `<Message>` survive; anything else yields a fixed text. The status is the caller's.
+pub fn storage_error_message(body: &str) -> String {
+    fn tag<'a>(body: &'a str, name: &str) -> Option<&'a str> {
+        let open = format!("<{name}>");
+        let start = body.find(&open)? + open.len();
+        let end = body[start..].find(&format!("</{name}>"))? + start;
+        Some(body[start..end].trim())
+    }
+    let Some(code) = tag(body, "Code")
+        .filter(|c| !c.is_empty() && c.len() <= 64 && c.bytes().all(|b| b.is_ascii_alphanumeric()))
+    else {
+        return "storage rejected the upload (no error code in the response)".into();
+    };
+    let message = tag(body, "Message").filter(|m| {
+        let l = m.to_ascii_lowercase();
+        m.len() <= 200
+            && !m.contains(['<', '&', '=', '/'])
+            && !["x-amz", "credential"].iter().any(|bad| l.contains(bad))
+            && !["AKIA", "ASIA"].iter().any(|bad| m.contains(bad))
+    });
+    match message {
+        Some(m) => format!("storage error {code}: {m}"),
+        None => format!("storage error {code}"),
+    }
+}
+
 /// A request body that streams `path` from disk in 64 KiB chunks.
 ///
 /// Reading the file whole (and cloning it for each retry attempt) holds one or
@@ -579,6 +609,71 @@ mod tests {
                 "{code} should not be retriable"
             );
         }
+    }
+
+    /// A realistic S3 `SignatureDoesNotMatch` body: it echoes the presigned query and the signing
+    /// inputs.
+    const S3_SIG_BODY: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>SignatureDoesNotMatch</Code>\
+<Message>The request signature we calculated does not match the signature you provided. Check your key and signing method.</Message>\
+<AWSAccessKeyId>ASIAEXAMPLEKEYID123</AWSAccessKeyId><StringToSign>AWS4-HMAC-SHA256\n20261214T000000Z\n20261214/us-east-1/s3/aws4_request\nabc123stringtosign</StringToSign>\
+<SignatureProvided>deadbeefsignature</SignatureProvided>\
+<CanonicalRequest>PUT\n/key\nX-Amz-Credential=ASIAEXAMPLEKEYID123%2F20261214&amp;X-Amz-Security-Token=SECRETTOKENVALUE&amp;X-Amz-Signature=deadbeefsignature</CanonicalRequest>\
+<RequestId>R1</RequestId></Error>";
+
+    #[test]
+    fn storage_error_keeps_only_code_and_safe_message() {
+        let m = storage_error_message(S3_SIG_BODY);
+        assert_eq!(
+            m,
+            "storage error SignatureDoesNotMatch: The request signature we calculated does not match the signature you provided. Check your key and signing method."
+        );
+        for leak in [
+            "ASIA",
+            "SECRETTOKEN",
+            "deadbeef",
+            "X-Amz",
+            "StringToSign",
+            "abc123",
+        ] {
+            assert!(!m.contains(leak), "{leak} leaked: {m}");
+        }
+    }
+
+    #[test]
+    fn storage_error_drops_a_message_that_carries_request_data() {
+        for msg in [
+            "bad X-Amz-Credential=ASIAX/2026",
+            "key ASIAEXAMPLEKEYID123 is bad",
+            "a<b",
+            "x".repeat(201).as_str(),
+        ] {
+            let body = format!("<Error><Code>AccessDenied</Code><Message>{msg}</Message></Error>");
+            assert_eq!(
+                storage_error_message(&body),
+                "storage error AccessDenied",
+                "{msg}"
+            );
+        }
+        assert_eq!(
+            storage_error_message("<Error><Code>AccessDenied</Code></Error>"),
+            "storage error AccessDenied"
+        );
+    }
+
+    #[test]
+    fn storage_error_without_a_clean_code_is_a_fixed_text() {
+        let fixed = "storage rejected the upload (no error code in the response)";
+        for body in [
+            "",
+            "plain text with X-Amz-Signature=abc",
+            "<Error><Code></Code></Error>",
+            "<Error><Code>Bad Code=1</Code></Error>",
+            "<Error><Code>Unclosed",
+        ] {
+            assert_eq!(storage_error_message(body), fixed, "{body}");
+        }
+        let long = format!("<Code>{}</Code>", "A".repeat(65));
+        assert_eq!(storage_error_message(&long), fixed);
     }
 
     #[test]
