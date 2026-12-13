@@ -1181,6 +1181,8 @@ mod tests {
             "https://SE?CRET@h/x",
             "https://user:12?SECRET@h/x",
             "https://user:SE#CRET@h/x",
+            "https://user:pa#ss@github.com/org/repo.git",
+            "https://user:pa?ss@github.com/org/repo.git",
             "SE?CRET@h:o/r",
         ] {
             assert_eq!(san(raw), None, "{raw}");
