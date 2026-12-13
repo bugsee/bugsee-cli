@@ -267,6 +267,7 @@ async fn upload_build_json_reports_registered_build_with_a_failed_sidecar() {
     let uri = server.uri();
     let out = tokio::task::spawn_blocking(move || {
         cli()
+            .env("RUST_LOG", "bugsee_cli=info")
             .args([
                 "--app-token",
                 "TKN",
