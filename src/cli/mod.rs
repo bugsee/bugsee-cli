@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 
+pub mod build;
 pub mod build_env;
 pub mod debug_files;
 pub mod dsym;
@@ -26,8 +27,9 @@ pub mod xcode_ipa;
 )]
 pub struct Cli {
     /// Bugsee API endpoint (defaults to https://api.bugsee.com).
-    /// Used only by upload-flavoured subcommands (`debug-files
-    /// upload`, `upload build`, `upload build-info`, `xcode post-action`,
+    /// Used only by network-talking subcommands (`debug-files
+    /// upload`, `upload build`, `upload build-info`, `build baseline`,
+    /// `build size-check`, `xcode post-action`,
     /// `xcode upload-dsyms`). Metadata-resolving
     /// subcommands (`vcs-metadata`, `ios-deps`, `build-env`, `dsym`,
     /// `sourcemaps inject`) do no network I/O and ignore this flag.
@@ -35,7 +37,8 @@ pub struct Cli {
     pub endpoint: Option<String>,
 
     /// Bugsee app token. Required by `debug-files upload`, `upload build`,
-    /// `upload build-info`, `xcode post-action` and `xcode upload-dsyms`;
+    /// `upload build-info`, `build baseline`, `build size-check`,
+    /// `xcode post-action` and `xcode upload-dsyms`;
     /// ignored by every other subcommand. Kept
     /// `global` so the same env-var-driven invocation shape works
     /// across all subcommands without per-call conditional plumbing
@@ -65,6 +68,14 @@ pub enum Command {
     /// client, compression, retry, chunking, and presigned-URL handshake.
     #[command(subcommand)]
     Upload(upload::UploadCommand),
+
+    /// Format-agnostic build-size commands: `baseline` prints the previous
+    /// build's size baseline, `size-check` evaluates a fresh artefact size
+    /// against it and reports a pass/warn/fail/skipped verdict (exit 40 on
+    /// fail). For build tools that are not Xcode — they get the CLI's proxy,
+    /// retry and error handling instead of a plain HTTP call.
+    #[command(subcommand)]
+    Build(build::BuildCommand),
 
     /// Pack a build artefact (+ optional R8/ProGuard mapping) into the
     /// normalized upload ZIP the worker's size-analysis job consumes. The
@@ -236,6 +247,7 @@ pub async fn dispatch(cli: Cli) -> anyhow::Result<()> {
         Command::DebugFiles(cmd) => debug_files::dispatch(cmd, cli.endpoint, cli.app_token).await,
         Command::Sourcemaps(cmd) => sourcemaps::dispatch(cmd, cli.endpoint, cli.app_token).await,
         Command::Upload(cmd) => upload::dispatch(cmd, cli.endpoint, cli.app_token).await,
+        Command::Build(cmd) => build::dispatch(cmd, cli.endpoint, cli.app_token).await,
         Command::Pack(args) => pack::dispatch(args),
         Command::VcsMetadata(args) => vcs_metadata::dispatch(args),
         Command::IosDeps(cmd) => ios_deps::dispatch(cmd),
