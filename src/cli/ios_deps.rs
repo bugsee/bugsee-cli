@@ -1116,7 +1116,14 @@ pub fn merge_dep_entries(sources: Vec<Vec<DepEntry>>, max_entries: usize) -> (Ve
                     //   overwrite above; this is the no-url case).
                     // - Preserve previous `parents` — the more
                     //   reliable graph signal.
-                    if prev.url.is_none() && entry.url.is_some() {
+                    // A url-bearing entry that is NOT scannable (a branch or
+                    // revision pin: url but no ecosystem) must not displace a
+                    // scannable one (a CocoaPods release), whose lookup would
+                    // be lost.
+                    if prev.url.is_none()
+                        && entry.url.is_some()
+                        && (entry.ecosystem.is_some() || prev.ecosystem.is_none())
+                    {
                         prev.url = entry.url;
                         // The ecosystem names how that url is looked
                         // up (cocoapods entry adopting an SPM url must
@@ -2655,13 +2662,38 @@ mod tests {
     }
 
     #[test]
-    fn merger_url_promotion_takes_the_incoming_ecosystem_whatever_it_is() {
+    fn merger_unscannable_url_entry_does_not_displace_a_scannable_one() {
+        // A url-bearing entry with no ecosystem (a branch pin) must not take
+        // the url, version and (absent) ecosystem over a scannable pod.
         let mut pods = dummy_entry("X");
         pods.ecosystem = Some(ECOSYSTEM_COCOAPODS.to_string());
         let incoming = dummy_entry_with_url("X", "https://example.com/x.git"); // no ecosystem
         let (out, _) = merge_dep_entries(vec![vec![pods], vec![incoming]], 100);
-        assert_eq!(out[0].ecosystem, None);
-        assert!(out[0].url.is_some());
+        assert_eq!(out[0].ecosystem.as_deref(), Some("cocoapods"));
+        assert_eq!(out[0].url, None);
+    }
+
+    #[test]
+    fn branch_pinned_spm_pin_does_not_displace_a_cocoapods_release_in_the_merge() {
+        let tmp = TempDir::new().unwrap();
+        let pods = write_fixture(
+            tmp.path(),
+            "Podfile.lock",
+            "PODS:\n  - lottie-ios (4.4.0)\n\nDEPENDENCIES:\n  - lottie-ios\n",
+        );
+        let spm = write_fixture(
+            tmp.path(),
+            "Package.resolved",
+            r#"{"pins":[{"identity":"lottie-ios","location":"https://github.com/airbnb/lottie-ios.git","state":{"branch":"main","revision":"abc"}}],"version":2}"#,
+        );
+        let (out, _) = merge_dep_entries(
+            vec![parse_podfile_lock(&pods), parse_package_resolved(&spm)],
+            100,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].ecosystem.as_deref(), Some("cocoapods"));
+        assert_eq!(out[0].version.as_deref(), Some("4.4.0"));
+        assert_eq!(out[0].url, None);
     }
 
     #[test]

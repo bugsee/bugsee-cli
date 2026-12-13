@@ -45,8 +45,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `github`/`git` entries also gain a `url` (the OSV `SwiftURL` key), as the Python agent already
   emitted; it is derived from the already credential-sanitised `name` ([#113]), so no
   secret-bearing value is added. When dedup adopts an SPM `url` over a CocoaPods entry, the
-  ecosystem follows the url. Unlike this CLI, the Python agent still tags every pod and every local and url-less SPM
-  pins, and every Carthage `git` entry (local paths and bare names included), `spm`.
+  ecosystem follows the url, but a url-bearing yet unscannable entry (a branch-only pin) never
+  displaces a scannable CocoaPods one. Unlike this CLI, the Python agent still tags every pod and
+  every local and url-less SPM pin, and every Carthage `git` entry (local paths and bare names included), `spm`.
 
 ## [0.9.0] - 2026-11-04
 
