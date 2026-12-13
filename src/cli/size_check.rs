@@ -145,6 +145,15 @@ pub fn format_pct(p: f64) -> String {
     }
 }
 
+/// Inclusive percent gate: `delta_bytes * 100 >= pct * baseline`. Comparing the
+/// derived `delta / base * 100` rounds (29% of 10000 -> 12900 gives
+/// 28.999999999999996), so a delta exactly at the threshold would miss. Both
+/// products are exact in f64 for integral thresholds and sizes below 2^53, and
+/// this is the same expression the JS plugin uses, so all producers agree.
+fn reaches_pct(delta_bytes: i64, baseline_size: u64, pct: f64) -> bool {
+    delta_bytes as f64 * 100.0 >= pct * baseline_size as f64
+}
+
 /// Pure threshold evaluation. Returns `(verdict, triggered_by, delta_bytes,
 /// delta_pct)`. A shrunk or flat artefact always PASSes (the feature is a growth
 /// alarm). FAIL wins over WARN; percent is checked before bytes within a
@@ -166,7 +175,7 @@ fn evaluate(
     let delta_bytes_u = delta_bytes as u64;
 
     if let Some(fp) = t.fail_pct {
-        if delta_pct >= fp {
+        if reaches_pct(delta_bytes, baseline_size, fp) {
             return (
                 Verdict::Fail,
                 Some(format!("fail threshold {}", format_pct(fp))),
@@ -186,7 +195,7 @@ fn evaluate(
         }
     }
     if let Some(wp) = t.warning_pct {
-        if delta_pct >= wp {
+        if reaches_pct(delta_bytes, baseline_size, wp) {
             return (
                 Verdict::Warn,
                 Some(format!("warning threshold {}", format_pct(wp))),
@@ -468,6 +477,47 @@ mod tests {
     fn zero_baseline_passes() {
         let t = thresholds(Some(1.0), Some(1));
         assert_eq!(evaluate(1_000_000, 0, &t).0, Verdict::Pass);
+    }
+
+    #[test]
+    fn pct_gate_is_inclusive_at_exact_boundary() {
+        // 10000 -> 12900 is exactly +29%, but the float percentage is
+        // 28.999999999999996.
+        let (hi, lo) = (std::hint::black_box(12900.0_f64), 10000.0_f64);
+        assert!((hi - lo) / lo * 100.0 < 29.0);
+        let t = thresholds(Some(29.0), None);
+        assert_eq!(evaluate(12900, 10000, &t).0, Verdict::Fail); // at
+        assert_eq!(evaluate(12899, 10000, &t).0, Verdict::Pass); // just below
+        assert_eq!(evaluate(12901, 10000, &t).0, Verdict::Fail); // just above
+        let w = Thresholds {
+            warning_pct: Some(29.0),
+            ..thresholds(None, None)
+        };
+        assert_eq!(evaluate(12900, 10000, &w).0, Verdict::Warn);
+        assert_eq!(evaluate(12899, 10000, &w).0, Verdict::Pass);
+    }
+
+    #[test]
+    fn bytes_gate_is_inclusive_at_boundary() {
+        let t = thresholds(None, Some(2900));
+        assert_eq!(evaluate(12900, 10000, &t).0, Verdict::Fail);
+        assert_eq!(evaluate(12899, 10000, &t).0, Verdict::Pass);
+        assert_eq!(evaluate(12901, 10000, &t).0, Verdict::Fail);
+    }
+
+    #[test]
+    fn fractional_pct_gate_boundary() {
+        let t = thresholds(Some(0.5), None);
+        assert_eq!(evaluate(10050, 10000, &t).0, Verdict::Fail);
+        assert_eq!(evaluate(10049, 10000, &t).0, Verdict::Pass);
+    }
+
+    #[test]
+    fn shrink_and_zero_base_never_trigger_pct() {
+        let t = thresholds(Some(0.1), None);
+        assert_eq!(evaluate(5000, 10000, &t).0, Verdict::Pass);
+        assert_eq!(evaluate(10000, 10000, &t).0, Verdict::Pass);
+        assert_eq!(evaluate(5000, 0, &t).0, Verdict::Pass);
     }
 
     #[test]
