@@ -45,6 +45,8 @@ async fn run(server_uri: &str, args: &[&str], envs: &[(&str, &str)]) -> (i32, Va
             // diagnostic or a literal `null` must not pass as "empty").
             if stdout.is_empty() {
                 Value::Null
+            } else if stdout.trim() == "null" {
+                panic!("stdout is a literal null, not empty: {stdout:?}")
             } else {
                 serde_json::from_str(&stdout)
                     .unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {stdout:?}"))

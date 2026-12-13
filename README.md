@@ -405,7 +405,7 @@ build's baseline (`{"build": {...} | null}`; an outage prints `{"build": null, "
 using the same evaluator as `xcode post-action` (inclusive thresholds; shrunk or flat always passes) and
 prints a verdict. Thresholds are the `BUGSEE_SIZE_CHECK_WARNING_PCT` / `_FAIL_PCT` / `_WARNING_BYTES` /
 `_FAIL_BYTES` variables or the matching flags (a flag wins; zero or negative disables a gate).
-`--exclude-uuid` is sent to the server only when given, so a re-run of an already-registered build never
+At most 2 attempts are made (30 s connect, 120 s request timeouts), so a hung host can hold the command for up to ~4 minutes before it is reported as an outage. `--exclude-uuid` is sent to the server only when given, so a re-run of an already-registered build never
 compares with itself.
 
 With `--json`, stdout carries one document (the human line always goes to stderr):

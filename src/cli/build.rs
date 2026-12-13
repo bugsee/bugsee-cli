@@ -65,7 +65,9 @@ Exit codes:
   31  with --fail-on-error: network failure after retries
 
 The HTTP stack honours HTTP_PROXY / HTTPS_PROXY / NO_PROXY and retries 408,
-429, 5xx and transport errors.";
+429, 5xx and transport errors. At most 2 attempts are made; with
+30 s connect and 120 s request timeouts a hung host can hold the command for up to
+~4 minutes before it reports `baseline_unavailable`.";
 
 const SIZE_CHECK_HELP: &str = "\
 Environment variables (a flag overrides its variable; a variable that is zero,
@@ -97,7 +99,9 @@ Exit codes:
   31  with --fail-on-error: network failure after retries
 
 The HTTP stack honours HTTP_PROXY / HTTPS_PROXY / NO_PROXY and retries 408,
-429, 5xx and transport errors.";
+429, 5xx and transport errors. At most 2 attempts are made; with
+30 s connect and 120 s request timeouts a hung host can hold the command for up to
+~4 minutes before it reports `baseline_unavailable`.";
 
 /// What identifies the baseline, shared by both subcommands.
 #[derive(Args, Debug)]
