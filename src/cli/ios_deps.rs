@@ -748,18 +748,20 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
             .map(|m| m.as_str())
             .unwrap_or("")
             .to_string();
-        // `git "<url>"` / `binary "<url>"` put the URL in the name slot;
-        // it must not carry credentials or a query into `name`/`id`.
-        if name.contains(['@', '?', '#', ':']) {
-            // An unsanitisable (ambiguous/empty) value is dropped whole:
-            // any truncation could still carry part of a secret.
-            match sanitize_dep_url(&name) {
-                Some(clean) => name = clean,
-                None => {
-                    // Not the raw line: it may hold a secret.
-                    tracing::warn!("ios-deps: dropping a Cartfile entry whose url could not be safely sanitised");
-                    continue;
-                }
+        // `git "<url>"` / `binary "<url>"` put the URL in the name slot, so
+        // EVERY origin is redacted (no pre-filter: an encoded credential such
+        // as `user%3Apass%40host/repo` has none of `@ ? # :`). An unredactable
+        // (ambiguous/empty) value drops the entry whole: any truncation could
+        // still carry part of a secret. `github "owner/repo"` passes through
+        // unchanged.
+        match sanitize_dep_url(&name) {
+            Some(clean) => name = clean,
+            None => {
+                // Not the raw line: it may hold a secret.
+                tracing::warn!(
+                    "ios-deps: dropping a Cartfile entry whose url could not be safely sanitised"
+                );
+                continue;
             }
         }
         let version = captures.get(3).map(|m| m.as_str().to_string());
@@ -1411,7 +1413,7 @@ mod tests {
         let p = dir.path().join("Cartfile.resolved");
         std::fs::write(
             &p,
-            "git \"/Users/me/lib@v2/Foo?token=SECRET\" \"8.0\"\ngit \"/Users/me/other@v2/Foo\" \"8.0\"\ngit \"https://host/org/pkg@1.0.git\" \"9.0\"\ngit \"github.com:org/q.git\" \"7.0\"\ngit \"github.com:org/q.git?token=x\" \"7.0\"\ngit \"https://h/x#a@b\" \"4.0\"\ngit \"https://user:SECRET@\" \"6.0\"\ngit \"https://user:SE#CRET@h/x\" \"6.0\"\ngit \"https://user:12?SECRET@h/x\" \"6.0\"\ngit \"SE?CRET@host:o/r\" \"6.0\"\ngit \"host:org/r.git?private_token=SECRET\" \"5.0\"\ngit \"user:tok@host:org/scp.git\" \"3.0\"\ngit \"https://user:tok@host/org/repo.git?t=1\" \"1.0\"\nbinary \"https://tok@host/x.json\" \"2.0\"\n",
+            "git \"user%3ASECRET%40host/repo\" \"8.1\"\ngit \"host/repo%40archive\" \"8.2\"\ngit \"/Users/me/lib@v2/Foo?token=SECRET\" \"8.0\"\ngit \"/Users/me/other@v2/Foo\" \"8.0\"\ngit \"https://host/org/pkg@1.0.git\" \"9.0\"\ngit \"github.com:org/q.git\" \"7.0\"\ngit \"github.com:org/q.git?token=x\" \"7.0\"\ngit \"https://h/x#a@b\" \"4.0\"\ngit \"https://user:SECRET@\" \"6.0\"\ngit \"https://user:SE#CRET@h/x\" \"6.0\"\ngit \"https://user:12?SECRET@h/x\" \"6.0\"\ngit \"SE?CRET@host:o/r\" \"6.0\"\ngit \"host:org/r.git?private_token=SECRET\" \"5.0\"\ngit \"user:tok@host:org/scp.git\" \"3.0\"\ngit \"https://user:tok@host/org/repo.git?t=1\" \"1.0\"\nbinary \"https://tok@host/x.json\" \"2.0\"\n",
         )
         .unwrap();
         let e = parse_cartfile_resolved(&p);

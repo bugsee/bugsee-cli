@@ -19,8 +19,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `?`/`#`/`\` inside a URL credential; an encoded `@`, `%40`; a control character) is omitted, never
   guessed: the entry stays, without `url`, and a warning names the package. A Cartfile
   `git "<url>"` / `binary "<url>"` line, whose URL becomes the dependency `name`/`id`, goes through
-  the same redaction when it contains `:`, `@`, `?` or `#`; an unredactable value drops that
-  entry, and a name that is redacted (userinfo or query cut, scp rewritten to `ssh://host/org/repo`) gets a
+  the same redaction (every origin, including an encoded `user%3Apass%40host/repo`); an
+  unredactable value drops that entry, and a name that is redacted (userinfo or query cut, scp rewritten to `ssh://host/org/repo`) gets a
   new dependency id once.
 
 ## [0.9.0] - 2026-11-04
