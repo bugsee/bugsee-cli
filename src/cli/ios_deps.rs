@@ -536,8 +536,9 @@ pub fn parse_package_resolved(path: &Path) -> Vec<DepEntry> {
 ///    `@` inside the authority (`https://u:p@host/x` -> `https://host/x`;
 ///    `ssh://git@host/o/r` loses its `git@` too).
 /// 3. An `@` AFTER the first `/` is ambiguous (an `@` in a path such as
-///    `/org/pkg@1.0.git`, or an unencoded `/` in a password) -> `None`. An
-///    `?`/`#` inside the authority followed by an `@` is likewise `None`.
+///    `/org/pkg@1.0.git`, or an unencoded `/` in a password) -> `None`. Any
+///    `@` after the `?`/`#` cut point is likewise `None` (the cut could have
+///    removed the end of userinfo), as is a leading `//`.
 /// 4. scp-style `[user@]host:org/repo` -> `ssh://host/org/repo` (same shape
 ///    as the `ssh://` form, no `user@`), under the same `@`-after-`/` rule.
 /// 5. No scheme and not scp-style (`/abs`, `./rel`, `C:\x`, `lib@v2/Foo`):
@@ -549,6 +550,11 @@ pub fn parse_package_resolved(path: &Path) -> Vec<DepEntry> {
 /// entry then simply has no `url`.
 pub(crate) fn sanitize_dep_url(raw: &str) -> Option<String> {
     let raw = raw.trim();
+    // A network-path reference (`//user:pw@host/x`) is not a valid pin and
+    // would otherwise be mistaken for a scheme-less local path.
+    if raw.starts_with("//") {
+        return None;
+    }
     let scheme_split = raw.split_once("://");
     // Whatever precedes `://` is echoed back, so it must be a real RFC 3986
     // scheme; anything else (`u:SECRET@h/x://y`) may carry credentials.
@@ -566,11 +572,10 @@ pub(crate) fn sanitize_dep_url(raw: &str) -> Option<String> {
     let Some(cut) = raw.find(['#', '?']) else {
         return sanitize_cut(raw, scheme_split.map(|(sc, _)| sc), start);
     };
-    // `?`/`#` before the first `/` and an `@` anywhere after it: the cut
-    // sits inside userinfo (`https://SE?CRET@h/x`, or even
-    // `https://SE?CR/ET@h/x` with a raw `/` after it) -> ambiguous.
-    let first_slash = raw[start.min(raw.len())..].find('/').map(|i| i + start);
-    if first_slash.is_none_or(|f| cut < f) && raw[cut..].contains('@') {
+    // Cutting at `?`/`#` could remove the `@` that ends userinfo whose
+    // secret contains `?`/`#` (`https://SE?CR/ET@h/x`, `https://u:S/E#T@h`).
+    // Credentials outrank precision: any `@` after the cut -> ambiguous.
+    if raw[cut..].contains('@') {
         return None;
     }
     sanitize_cut(&raw[..cut], scheme_split.map(|(sc, _)| sc), start)
@@ -1215,12 +1220,22 @@ mod tests {
             assert_eq!(san(raw), None, "{raw}");
         }
         // `@` only in the query/fragment: just cut.
-        assert_eq!(
-            san("https://host/x?email=a@b.com&token=SECRET"),
-            Some("https://host/x".into())
-        );
-        assert_eq!(san("https://host/x#a@b"), Some("https://host/x".into()));
-        assert_eq!(san("ftp://h/x?SEC@RET"), Some("ftp://h/x".into()));
+        // `@` only after a real path + query/fragment is also omitted (the
+        // cut cannot be told apart from a secret containing `?`/`#`).
+        for raw in [
+            "https://host/x?email=a@b.com&token=SECRET",
+            "https://host/x#a@b",
+            "ftp://h/x?SEC@RET",
+            "https://u:SE/CR#ET@github.com/o/r.git",
+            "https://git:S/ECRET#@host/x",
+            "user:SE/CR#ET@github.com:o/r.git",
+            "user:SE/CR?ET@h:o/r",
+            "file://tok:SE@CR/?ET@/x",
+            "//u:SECRET@host/x",
+        ] {
+            assert_eq!(san(raw), None, "{raw}");
+        }
+        assert_eq!(san("https://host/x?a=b#c"), Some("https://host/x".into()));
     }
 
     #[test]
@@ -1258,7 +1273,6 @@ mod tests {
                 "/Users/me/other@v2/Foo",
                 "ssh://github.com/org/q.git",
                 "ssh://github.com/org/q.git",
-                "https://h/x",
                 "ssh://host/org/r.git",
                 "ssh://host/org/scp.git",
                 "https://host/org/repo.git",

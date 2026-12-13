@@ -15,8 +15,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   scp-style `git@host:org/repo` is normalised to `ssh://host/org/repo` (no `user@` emitted);
   userinfo is stripped up to the last `@` inside the authority. Credentials outrank precision, so
   an `@` after the first `/` (a path such as `/org/pkg@1.0.git`, or an unencoded `/` in a
-  password) or a `?`/`#` inside userinfo is ambiguous and the `url` is omitted, never guessed.
-  Local paths (`/abs`, `./rel`, `C:\x`) are left untouched, so `/Users/me/lib@v2/Foo` and
+  password) or an `@` after a `?`/`#` is ambiguous and the `url` is omitted, never guessed.
+  Local paths (`/abs`, `./rel`, `C:\x`) are left untouched apart from query/fragment, so `/Users/me/lib@v2/Foo` and
   `/Users/me/other@v2/Foo` stay distinct. A Cartfile `git "<url>"` / `binary "<url>"` line,
   whose URL becomes the dependency `name`/`id`, is sanitised the same way when it contains `:`,
   `@`, `?` or `#` (an unsanitisable value drops that entry rather than risk a partial secret; a
