@@ -133,9 +133,12 @@ pub enum UploadCommand {
         /// "dry_run":bool}` (`sidecar` is `"dependencies"` or `"timings"`). A sidecar (deps/timings)
         /// failure after a successful registration still exits 0 -- the build IS registered -- and is
         /// listed here, so a caller never has to parse stderr nor retry (a second registration POST can
-        /// double-register). When a later step fails after registration (e.g. the artefact PUT) the
+        /// double-register). When the artefact PUT fails after registration (the default single-PUT path) the
         /// object is still printed, with `build_registered` true, the `build_id` and an extra
         /// `"error":str`, and the exit code stays non-zero. An error before registration prints nothing.
+        /// With `--chunked` the registration is the last request, and a 2xx with an unusable body leaves
+        /// stdout empty although the server may have created the build: empty stdout does not prove "never
+        /// registered" there.
         #[arg(long)]
         json: bool,
     },

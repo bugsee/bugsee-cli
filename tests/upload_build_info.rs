@@ -348,8 +348,9 @@ async fn upload_build_json_prints_the_object_when_the_artefact_put_fails_after_r
     let out = tokio::task::spawn_blocking(move || upload_build_json(uri, payload, artifact))
         .await
         .unwrap();
-    assert!(
-        !out.status.success(),
+    assert_eq!(
+        out.status.code(),
+        Some(30),
         "the artefact is the primary payload: {out:?}"
     );
     let v: serde_json::Value =
@@ -377,7 +378,7 @@ async fn upload_build_json_prints_nothing_when_registration_fails() {
     let out = tokio::task::spawn_blocking(move || upload_build_json(uri, payload, artifact))
         .await
         .unwrap();
-    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(30), "{out:?}");
     assert!(
         out.stdout.is_empty(),
         "{:?}",
@@ -434,7 +435,7 @@ async fn upload_build_json_never_echoes_credentials_from_a_storage_error_body() 
     })
     .await
     .unwrap();
-    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(30), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
@@ -473,7 +474,7 @@ async fn upload_build_json_prints_the_object_when_registration_signs_no_artefact
     let out = tokio::task::spawn_blocking(move || upload_build_json(uri, payload, artifact))
         .await
         .unwrap();
-    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(30), "{out:?}");
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON object");
     assert_eq!(v["build_registered"], true);
     assert_eq!(v["build_id"], "b-noep");

@@ -13,7 +13,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   only a low-level log line, so a broken or proxied response no longer looks like a first build. The exit
   code is unchanged.
 - **`upload build --json` prints its object on a failure after registration too (#135).** When the build
-  registered but a later step failed (the artefact PUT), stdout now carries the JSON object with
+  registered but the artefact PUT then failed (the default single-PUT path; with `--chunked` an unusable 2xx
+  registration body still leaves stdout empty), stdout now carries the JSON object with
   `build_registered: true`, the `build_id` and an `error` field; the exit code stays non-zero. `build_id` is
   now `null` (not `""`) in both objects when the server returned no id. An error
   before registration still prints nothing.

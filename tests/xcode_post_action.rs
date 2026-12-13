@@ -377,6 +377,15 @@ async fn binary_size_check_fail_flag_exits_40_e2e() {
     result.unwrap();
 }
 
+/// stdout of the post-action must stay the one machine-readable JSON report (the skip notice goes to
+/// stderr only): parse it and pin the registration and size-check fields.
+fn assert_clean_report(out: &std::process::Output) {
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout is the JSON report");
+    assert_eq!(v["build_registered"], true, "{v}");
+    assert_eq!(v["size_check"], "skip", "{v}");
+}
+
 /// Spec (`upload-flows.md`, Size check): an unparseable baseline body is a skip WITH a notice, never a
 /// silent one, and never a failure -- the build registers and the exit stays 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -406,8 +415,8 @@ async fn unparseable_baseline_body_skips_with_a_notice_and_exits_0_e2e() {
         srcroot.to_string_lossy().into_owned(),
         dsym_dir.to_string_lossy().into_owned(),
     );
-    let result = tokio::task::spawn_blocking(move || {
-        cli()
+    let out = tokio::task::spawn_blocking(move || {
+        let assert = cli()
             .args([
                 "--endpoint",
                 &endpoint,
@@ -429,9 +438,11 @@ async fn unparseable_baseline_body_skips_with_a_notice_and_exits_0_e2e() {
             .success()
             .stderr(contains("Bugsee size check skipped: baseline unavailable"))
             .stderr(contains("baseline response could not be parsed"));
+        assert.get_output().clone()
     })
-    .await;
-    result.unwrap();
+    .await
+    .unwrap();
+    assert_clean_report(&out);
 }
 
 /// `{ build: null }` is a first build: a silent skip, no notice (spec: "no baseline (silent)").
@@ -465,8 +476,8 @@ async fn first_build_baseline_prints_no_skip_notice_e2e() {
         srcroot.to_string_lossy().into_owned(),
         dsym_dir.to_string_lossy().into_owned(),
     );
-    let result = tokio::task::spawn_blocking(move || {
-        cli()
+    let out = tokio::task::spawn_blocking(move || {
+        let assert = cli()
             .args([
                 "--endpoint",
                 &endpoint,
@@ -487,7 +498,9 @@ async fn first_build_baseline_prints_no_skip_notice_e2e() {
             .assert()
             .success()
             .stderr(contains("size check skipped").not());
+        assert.get_output().clone()
     })
-    .await;
-    result.unwrap();
+    .await
+    .unwrap();
+    assert_clean_report(&out);
 }
