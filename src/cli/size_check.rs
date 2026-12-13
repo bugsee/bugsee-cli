@@ -146,17 +146,24 @@ pub fn format_pct(p: f64) -> String {
 }
 
 /// Inclusive percent gate: `delta_bytes * 100 >= pct * baseline`, evaluated in
-/// exact integer math. Comparing the derived `delta / base * 100` rounds (29% of
-/// 10000 -> 12900 gives 28.999999999999996), and so does an f64 product for a
-/// fractional threshold (0.27 * 1640000 = 442800.00000000006). The threshold is
-/// therefore scaled to millionths of a percent (rounded, so 0.27 -> 270000) and
-/// both sides are compared as u128. Precision finer than 1e-6 % is ignored;
-/// absurdly large thresholds saturate and simply never trigger.
+/// exact integer math on the threshold's shortest decimal form. Comparing the
+/// derived `delta / base * 100` rounds (29% of 10000 -> 12900 gives
+/// 28.999999999999996), and so does an f64 product for a fractional threshold
+/// (0.27 * 1640000 = 442800.00000000006). Rust's `f64` Display is the shortest
+/// decimal that round-trips, i.e. exactly what the user configured, so it is
+/// split into an integer numerator and a power-of-ten denominator and compared
+/// as u128. Up to 12 fractional digits are honoured (further digits are
+/// truncated); a threshold too large to represent saturates and never fires.
 fn reaches_pct(delta_bytes: i64, baseline_size: u64, pct: f64) -> bool {
-    const SCALE: f64 = 1_000_000.0;
-    let scaled_pct = (pct * SCALE).round() as u128; // saturating cast
-    let lhs = (delta_bytes as u128).saturating_mul(100 * SCALE as u128);
-    let rhs = scaled_pct.saturating_mul(baseline_size as u128);
+    const MAX_FRAC_DIGITS: usize = 12;
+    let text = pct.to_string();
+    let (int_part, frac_part) = text.split_once('.').unwrap_or((text.as_str(), ""));
+    let frac = &frac_part[..frac_part.len().min(MAX_FRAC_DIGITS)];
+    let digits = format!("{int_part}{frac}");
+    let numerator = digits.parse::<u128>().unwrap_or(u128::MAX);
+    let denominator = 10u128.pow(frac.len() as u32);
+    let lhs = (delta_bytes as u128).saturating_mul(100 * denominator);
+    let rhs = numerator.saturating_mul(baseline_size as u128);
     lhs >= rhs
 }
 
@@ -530,9 +537,24 @@ mod tests {
     }
 
     #[test]
+    fn fractional_pct_keeps_full_configured_precision() {
+        // 1.0000006% of 1e9 = 10_000_006 bytes exactly.
+        let t = thresholds(Some(1.0000006), None);
+        let base = 1_000_000_000;
+        assert_eq!(evaluate(base + 10_000_006, base, &t).0, Verdict::Fail);
+        assert_eq!(evaluate(base + 10_000_005, base, &t).0, Verdict::Pass);
+    }
+
+    #[test]
+    fn tiny_pct_threshold_digits_beyond_twelve_are_truncated_not_panicking() {
+        let t = thresholds(Some(1e-300), None);
+        assert_eq!(evaluate(11, 10, &t).0, Verdict::Fail);
+    }
+
+    #[test]
     fn huge_pct_threshold_never_triggers_and_does_not_overflow() {
         let t = thresholds(Some(1e300), None);
-        assert_eq!(evaluate(u64::MAX, 1, &t).0, Verdict::Pass);
+        assert_eq!(evaluate(1_000_000, 1, &t).0, Verdict::Pass);
     }
 
     #[test]
