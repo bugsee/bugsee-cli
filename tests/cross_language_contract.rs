@@ -116,6 +116,30 @@ fn ios_deps_collect_emits_expected_per_entry_keys() {
 }
 
 #[test]
+fn ios_deps_collect_sets_ecosystem_per_source() {
+    // Without `ecosystem` the worker's vulnerability scan skips the entry
+    // (#111). The fixture has a Podfile.lock and a Package.resolved.
+    let root = fixture("ios_deps");
+    let v = run_and_parse_json(&[
+        "ios-deps",
+        "collect",
+        "--project-root",
+        root.to_str().unwrap(),
+    ]);
+    let eco = |name: &str| {
+        v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == name)
+            .unwrap_or_else(|| panic!("fixture entry {name} missing"))["ecosystem"]
+            .clone()
+    };
+    assert_eq!(eco("Alamofire"), "cocoapods");
+    assert_eq!(eco("swift-collections"), "spm");
+}
+
+#[test]
 fn ios_deps_collect_omits_none_valued_optional_fields() {
     // The Rust DepEntry uses
     // `#[serde(skip_serializing_if = "Option::is_none")]` for

@@ -28,6 +28,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   gate compared a rounded float percentage, so 10000 -> 12900 bytes (28.999999999999996%) missed a 29%
   gate. It now compares `delta * 100 >= threshold * base` in exact integer math on the threshold's decimal
   form (up to 12 fractional digits), so fractional thresholds such as 0.27% and 1.0000006% are exact too.
+- **`ios-deps` entries now carry an `ecosystem` ([#111]), so iOS dependencies are
+  vulnerability-scanned.** The worker builds a scan query only for a library entry whose
+  `ecosystem` maps to an OSV one, and the CLI emitted none, so whenever the CLI was present (the
+  normal case) an iOS build got a Dependencies list but zero findings. `Podfile.lock` entries are
+  `cocoapods` (not a pod listed under `EXTERNAL SOURCES` / `CHECKOUT OPTIONS`: a `:git` / `:path`
+  fork or development pod is not the public pod of that name, so it is not tagged); `Package.resolved` (v1/v2/v3) entries and Carthage `github`/`git` entries are
+  `spm`, only with a remote `url` (what that lookup is keyed on). A Carthage `binary` entry, a
+  local-path Carthage `git` remote and `otool` vendored frameworks have neither `url` nor
+  ecosystem (nothing to scan); the same now holds for a `Package.resolved` pin whose `location`
+  is local (a path or `file:`) or a registry identity, whose `url` is no longer sent (it was a
+  filesystem path or a non-URL) so a same-id CocoaPods entry stays scannable. A `Package.resolved` pin resolved only to a branch
+  or revision (no `state.version`) is listed with its `url` and version but not tagged, since OSV
+  matches a branch name as an ordinary version (bugsee-background-worker#206); Carthage versions
+  are sent as written, as the agent does. Carthage
+  `github`/`git` entries also gain a `url` (the OSV `SwiftURL` key), as the Python agent already
+  emitted; it is derived from the already credential-sanitised `name` ([#113]), so no
+  secret-bearing value is added. When dedup adopts an SPM `url` over a CocoaPods entry, the
+  ecosystem follows the url, but a url-bearing yet unscannable entry (a branch-only pin) never
+  displaces a scannable CocoaPods one. Unlike this CLI, the Python agent still tags every pod and
+  every local and url-less SPM pin, and every Carthage `git` entry (local paths and bare names included), `spm`.
 
 ## [0.9.0] - 2026-11-04
 
@@ -74,6 +94,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 [#100]: https://github.com/bugsee/bugsee-cli/pull/100
 [#102]: https://github.com/bugsee/bugsee-cli/pull/102
 [#103]: https://github.com/bugsee/bugsee-cli/pull/103
+[#111]: https://github.com/bugsee/bugsee-cli/issues/111
 [#113]: https://github.com/bugsee/bugsee-cli/issues/113
 
 ## [0.8.2] - 2026-10-30
