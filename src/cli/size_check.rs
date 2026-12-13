@@ -513,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn shrink_and_zero_base_never_trigger_pct() {
+    fn flat_shrunk_and_zero_base_pass_with_pct_gate() {
         let t = thresholds(Some(0.1), None);
         assert_eq!(evaluate(5000, 10000, &t).0, Verdict::Pass);
         assert_eq!(evaluate(10000, 10000, &t).0, Verdict::Pass);
