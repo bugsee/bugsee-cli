@@ -389,6 +389,43 @@ Local only: writes the normalized upload ZIP the worker's size-analysis job cons
 nothing. The artefact is STORED verbatim (it is already compressed); the mapping is zstd-compressed
 (method 93). Lets the Gradle plugin delegate compression instead of bundling zstd-jni.
 
+### `build baseline` / `build size-check`
+
+```
+bugsee-cli build baseline   --package-id <id> --format <js|apk|aab|ipa|...> [--build-configuration <cfg>] [--exclude-uuid <uuid>] [--fail-on-error]
+bugsee-cli build size-check --package-id <id> --format <fmt> --artifact-size <bytes> [--build-configuration <cfg>]
+                            [--exclude-uuid <uuid>] [--warning-pct N] [--fail-pct N] [--warning-bytes N] [--fail-bytes N]
+                            [--fail-on-error] [--json]
+```
+
+The in-build size check, for **any** artefact format, so build tools other than Xcode (the JavaScript
+bundler plugins first) get the CLI's HTTP stack — `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`, and retry
+of 408/429/5xx and transport errors — instead of a plain `fetch`. `build baseline` prints the previous
+build's baseline (`{"build": {...} | null}`); `build size-check` also compares it with `--artifact-size`
+using the same evaluator as `xcode post-action` (inclusive thresholds; shrunk or flat always passes) and
+prints a verdict. Thresholds are the `BUGSEE_SIZE_CHECK_WARNING_PCT` / `_FAIL_PCT` / `_WARNING_BYTES` /
+`_FAIL_BYTES` variables or the matching flags (a flag wins; zero or negative disables a gate).
+`--exclude-uuid` is sent to the server only when given, so a re-run of an already-registered build never
+compares with itself.
+
+With `--json`, stdout carries one document (the human line always goes to stderr):
+
+```json
+{"verdict":"warn","reason":null,"message":"warning: Bugsee size check: ...","artifact_size":1100,
+ "baseline":{"artifact_size":1000,"version":"1.2.3","build":"45"},"delta_bytes":100,"delta_pct":10.0,
+ "triggered_by":"warning threshold 5%","thresholds":{"warning_pct":5.0,"fail_pct":null,"warning_bytes":null,"fail_bytes":null}}
+```
+
+`verdict` is `pass`, `warn`, `fail` or `skipped`; a skip carries `reason` = `no_thresholds`,
+`no_baseline`, `baseline_has_no_size` or `baseline_unavailable`.
+
+| Exit | Meaning |
+|------|---------|
+| 0    | `pass`, `warn` or `skipped` — **an outage is `skipped`, never a failure** |
+| 40   | `fail` — a configured FAIL threshold was crossed |
+| 20   | invalid input (missing token / package id / format / artefact size, malformed threshold) |
+| 21 / 30 / 31 | only with `--fail-on-error`: token rejected / server error / network failure |
+
 ### `xcode post-action`
 
 ```
@@ -616,7 +653,8 @@ src/
     xcode.rs             xcode post-action / upload-dsyms
     xcactivitylog.rs     build-timings decode (post-action)
     xcode_ipa.rs         .app → .ipa packaging + Mach-O UUID (post-action)
-    size_check.rs        in-build size gate (post-action)
+    size_check.rs        in-build size gate (post-action) + the shared baseline lookup / evaluator
+    build.rs             build baseline / build size-check (format-agnostic)
     update.rs            update
   symbols/             per-format discovery + identification (dsym, elf, pdb, proguard, sourcemap,
                        il2cpp_linemap; rust classifies across them by container magic; suffix = --extension)
