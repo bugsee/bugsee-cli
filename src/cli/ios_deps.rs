@@ -541,8 +541,8 @@ pub fn parse_package_resolved(path: &Path) -> Vec<DepEntry> {
 /// fragment and query cut, result `ssh://host/path` (leading `/` of the
 /// path removed, no `user@`).
 ///
-/// Local paths (`/abs`, `./rel`, `../rel`, `~/x`, `C:/x`, anything with a
-/// backslash): no userinfo stripping and no ambiguity test; only the
+/// Local paths (`/abs`, `./rel`, `../rel`, `~/x`, `C:/x`, `C:\x`, `\\unc`): no userinfo
+/// stripping and no ambiguity test; only the
 /// fragment and query are cut.
 ///
 /// Fail-closed additions: a non-RFC-3986 scheme before `://`, a leading
@@ -566,7 +566,7 @@ pub(crate) fn sanitize_dep_url(raw: &str) -> Option<String> {
         }
     }
     let cut_at = |s: &str| s.find(['#', '?']).unwrap_or(s.len());
-    // Local paths (and Windows backslash values): no userinfo, no ambiguity
+    // Local paths (incl. Windows drive/UNC paths): no userinfo, no ambiguity
     // test; only query/fragment are cut, so `lib@v2` / `other@v2` stay distinct.
     if scheme_split.is_none() && is_local_path(raw) {
         let s = &raw[..cut_at(raw)];
@@ -607,10 +607,15 @@ pub(crate) fn sanitize_dep_url(raw: &str) -> Option<String> {
 /// paths differing only before an `@` keep distinct ids.
 fn is_local_path(name: &str) -> bool {
     let b = name.as_bytes();
-    name.starts_with(['/', '~'])
+    // A bare backslash is NOT enough (`user:pa\\ss@host:org/repo`): only a
+    // drive path or a `\\`-rooted/relative form counts as a Windows path.
+    name.starts_with('/')
+        || name.starts_with("~/")
         || name.starts_with("./")
         || name.starts_with("../")
-        || name.contains('\\')
+        || name.starts_with("\\\\")
+        || name.starts_with(".\\")
+        || name.starts_with("..\\")
         || (b.len() >= 2
             && b[0].is_ascii_alphabetic()
             && b[1] == b':'
@@ -1255,6 +1260,10 @@ mod tests {
             "https://host/x?email=a@b.com&token=SECRET",
             "https://host/x#a@b&token=SECRET",
             "\u{fc}:SECRET@h\u{f6}st/x",
+            "user:SECRET\\ss@host:org/repo.git",
+            "tok-SECRET@host/x\\y",
+            "SECRET@host\\x",
+            "~user:SECRET@host/x",
         ] {
             // Either cleaned or omitted, never carrying any part of a secret.
             if let Some(out) = san(raw) {
