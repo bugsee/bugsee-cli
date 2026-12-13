@@ -3108,6 +3108,7 @@ mod tests {
             type_: "library".into(),
             parents: Vec::new(),
             url: None,
+            ecosystem: None,
         }
     }
 

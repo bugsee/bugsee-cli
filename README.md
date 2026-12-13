@@ -174,13 +174,13 @@ Discovers and parses iOS dependency manifests at `<PATH>` and its ancestors (up 
 
 ```json
 {
-  "entries": [{"id":"library::Alamofire","group":"","name":"Alamofire","direct":true,"type":"library","parents":[],"version":"5.10.0","url":"https://github.com/Alamofire/Alamofire.git"}],
+  "entries": [{"id":"library::Alamofire","group":"","name":"Alamofire","direct":true,"type":"library","parents":[],"version":"5.10.0","url":"https://github.com/Alamofire/Alamofire.git","ecosystem":"spm"}],
   "scope_label": "all",
   "truncated": false
 }
 ```
 
-`version`, `scope`, and `url` are omitted when absent; `parents` is always present (an empty list when none). Mirrored on the Python side. The `url` field is load-bearing for OSV SwiftURL ecosystem vuln lookups — drift on the optional-field semantics silently degrades vuln-scan coverage.
+`version`, `scope`, `url`, and `ecosystem` are omitted when absent (`ecosystem` is `cocoapods` for `Podfile.lock` (except pods from `EXTERNAL SOURCES`), `spm` for `Package.resolved` and Carthage `github`/`git` entries that have a `url` (`spm` is keyed on it), and unset for Carthage `binary`, a local-path Carthage `git` remote a `Package.resolved` pin with no remote url (local-package or registry) or resolved only to a branch/revision, and vendored frameworks; the worker's vulnerability scan skips a library entry without it); `parents` is always present (an empty list when none). Mirrored on the Python side (which still tags local and url-less SPM pins and every Carthage `git` entry `spm`). The `url` field is load-bearing for OSV SwiftURL ecosystem vuln lookups — drift on the optional-field semantics silently degrades vuln-scan coverage.
 
 ### `build-env` helpers
 

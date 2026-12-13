@@ -41,7 +41,9 @@
 //!   "direct":  true,
 //!   "scope":   null,
 //!   "type":    "library" | "file",
-//!   "parents": ["library::Foo", ...]
+//!   "parents": ["library::Foo", ...],
+//!   "url":     "https://github.com/o/r.git", // omitted when unknown
+//!   "ecosystem": "cocoapods" | "spm"         // omitted when not scannable
 //! }
 //! ```
 //!
@@ -130,7 +132,9 @@ pub struct CollectArgs {
 /// `_build_dependencies_payload` consumes.
 ///
 /// The optional `url` field is populated from Package.resolved's
-/// `location` field for SPM entries — it's the key OSV's
+/// `location` field for SPM entries with a REMOTE location (a local path,
+/// `file:` URI or registry identity gets none) (and from the Git URL of a Carthage
+/// `github`/`git` origin) — it's the key OSV's
 /// SwiftURL ecosystem uses for vulnerability lookups. Dedup
 /// prefers entries that carry `url` over those that don't (same
 /// package via CocoaPods vs SPM → SPM wins because it has the
@@ -150,7 +154,24 @@ pub struct DepEntry {
     pub parents: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Package-manager token the worker maps to an OSV ecosystem
+    /// (`"cocoapods"` / `"spm"`). The vulnerability scan skips a library
+    /// entry without one, so it is REQUIRED on every entry a registry can
+    /// resolve; left unset for entries with no backend mapping (a binary
+    /// Carthage entry, a local-path Carthage `git` remote, an `otool`
+    /// vendored framework, a `Package.resolved` pin with no remote url:
+    /// local-package, registry or unsanitisable). Same values as the Python
+    /// agent's `_dep_entry`, except those local / url-less cases, which the
+    /// agent still tags `spm`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ecosystem: Option<String>,
 }
+
+/// `ecosystem` for CocoaPods entries (worker: SwiftURL via the CocoaPods CDN).
+pub const ECOSYSTEM_COCOAPODS: &str = "cocoapods";
+/// `ecosystem` for SwiftPM entries and Carthage `github`/`git` origins
+/// (worker: OSV `SwiftURL`, keyed on `url`).
+pub const ECOSYSTEM_SPM: &str = "spm";
 
 /// Top-level CLI output shape. Mirrors the Python
 /// `_collect_all_dependencies` return tuple
@@ -285,6 +306,9 @@ pub fn parse_podfile_lock(path: &Path) -> Vec<DepEntry> {
     // past is ignored.
     let mut pods_lines: Vec<&str> = Vec::new();
     let mut deps_lines: Vec<&str> = Vec::new();
+    // EXTERNAL SOURCES / CHECKOUT OPTIONS name the pods NOT resolved from a
+    // spec repo (`:git`, `:path`, `:podspec`): not the public pod of that name.
+    let mut external_lines: Vec<&str> = Vec::new();
     let mut current: Option<&mut Vec<&str>> = None;
     for line in content.lines() {
         let trimmed = line.trim_end();
@@ -293,6 +317,7 @@ pub fn parse_podfile_lock(path: &Path) -> Vec<DepEntry> {
             current = match header {
                 "PODS" => Some(&mut pods_lines),
                 "DEPENDENCIES" => Some(&mut deps_lines),
+                "EXTERNAL SOURCES" | "CHECKOUT OPTIONS" => Some(&mut external_lines),
                 _ => None,
             };
             continue;
@@ -352,6 +377,21 @@ pub fn parse_podfile_lock(path: &Path) -> Vec<DepEntry> {
         }
     }
 
+    // Pod roots listed under EXTERNAL SOURCES / CHECKOUT OPTIONS: `  Name:`
+    // at a 2-space indent (their `:git:` / `:path:` attributes are deeper).
+    let external_roots: HashSet<String> = external_lines
+        .iter()
+        .filter_map(|l| {
+            let body = l.strip_prefix("  ")?;
+            if body.starts_with([' ', '-', ':', '#']) {
+                return None;
+            }
+            let name = body.trim_end().strip_suffix(':')?;
+            let name = name.trim_matches(['"', '\'']);
+            (!name.is_empty()).then(|| name.to_string())
+        })
+        .collect();
+
     // Reverse the children map to build the parents lookup.
     let mut parents_by_name: HashMap<String, Vec<String>> = HashMap::new();
     for name in &order {
@@ -384,6 +424,11 @@ pub fn parse_podfile_lock(path: &Path) -> Vec<DepEntry> {
             // the same package is also pulled via SPM) should win
             // on dedup so the OSV vuln lookup has a URL key.
             url: None,
+            // A pod from `:git` / `:path` / `:podspec` is not the public pod
+            // of that name (a fork or a development pod): never scanned as it.
+            // Subspecs (`Foo/Bar`) follow their root pod.
+            ecosystem: (!external_roots.contains(name.split('/').next().unwrap_or(name)))
+                .then(|| ECOSYSTEM_COCOAPODS.to_string()),
         });
     }
     out
@@ -501,10 +546,29 @@ pub fn parse_package_resolved(path: &Path) -> Vec<DepEntry> {
             .or_else(|| pin.pointer("/repositoryURL").and_then(|s| s.as_str()));
         // Package.resolved can carry `https://<token>@host/...` for private
         // packages; never ship credentials.
-        let url = raw_url.and_then(sanitize_dep_url);
+        let mut url = raw_url.and_then(sanitize_dep_url);
         if url.is_none() && raw_url.is_some_and(|u| !u.trim().is_empty()) {
             // Name only: the raw value may hold a secret.
             tracing::warn!(dependency = %name, "ios-deps: omitting url that could not be safely sanitised");
+        }
+
+        // `spm` is keyed on a REMOTE url (OSV SwiftURL). A local-package pin
+        // (filesystem path / `file:`) or a registry pin (an identity, no `://`) has none, so it
+        // gets neither `url` nor `ecosystem`, as for Carthage: that keeps a
+        // home-directory path off the wire and lets a CocoaPods entry for the
+        // same id keep `cocoapods` through the merge.
+        let remote = url
+            .as_deref()
+            .is_some_and(|u| is_remote_origin(raw_url.unwrap_or(""), u));
+        // Only a pin resolved to a release (`state.version`) is scanned: a
+        // branch name or a bare revision is not a version OSV can match (a
+        // branch is matched as an ordinary version, giving false findings), so
+        // such a pin keeps its `url` and `version` for display but no ecosystem
+        // (bugsee-background-worker#206).
+        let released = pin.pointer("/state/version").is_some_and(|v| v.is_string());
+        let ecosystem = (remote && released).then(|| ECOSYSTEM_SPM.to_string());
+        if !remote {
+            url = None;
         }
 
         out.push(DepEntry {
@@ -516,6 +580,7 @@ pub fn parse_package_resolved(path: &Path) -> Vec<DepEntry> {
             scope: None,
             type_: "library".to_string(),
             parents: Vec::new(),
+            ecosystem,
             url,
         });
     }
@@ -622,6 +687,27 @@ fn is_local_path(t: &str) -> bool {
             && matches!(b[2], b'/' | b'\\'))
 }
 
+/// A local filesystem origin: a local path (see `is_local_path`) or a `file:` /
+/// `<x>+file:` URI. Such an origin has no registry to resolve it, so it is listed but never
+/// tagged with an ecosystem.
+fn is_local_origin(s: &str) -> bool {
+    // The sanitiser trims its input, so judge the same text.
+    let s = s.trim();
+    let scheme = s
+        .split_once(':')
+        .map(|(sc, _)| sc.to_ascii_lowercase())
+        .unwrap_or_default();
+    is_local_path(s) || scheme == "file" || scheme.ends_with("+file")
+}
+
+/// Whether a dependency origin is a REMOTE one OSV's `SwiftURL` can key on: the
+/// sanitised value has a `://`, and neither it nor the RAW value is a local
+/// origin (sanitising can turn a local `file:x@ssh://h/p` into a remote-looking
+/// `ssh://h/p`, or strip a `user@` off a local path). One rule for every parser.
+fn is_remote_origin(raw: &str, sanitised: &str) -> bool {
+    sanitised.contains("://") && !is_local_origin(sanitised) && !is_local_origin(raw)
+}
+
 /// `[user@]host:path` per the spec's scp class; `(host, original path)`.
 fn scp_parts(t: &str) -> Option<(&str, &str)> {
     let bad = |c: char| matches!(c, ':' | '/' | '\\' | '@');
@@ -726,7 +812,10 @@ fn redact_authority(scheme: Option<&str>, rest: &str, t: &str, start: usize) -> 
 // ─── Cartfile.resolved parser ───────────────────────────────────────
 
 /// Parse a Cartfile.resolved. `github "repo" "version"` /
-/// `git "url" "version"` / `binary "url" "version"`.
+/// `git "url" "version"` / `binary "url" "version"`. `github`/`git`
+/// origins carry `ecosystem: spm` + a `url`; `binary` and a local-path
+/// `git` remote (`/…`, `./…`, `../…`, `~/…`, `C:\\…`, `.\\…`, `file:`;
+/// also a `user@~/path` that sanitises into one) carry neither.
 pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
     let content = match fs::read_to_string(path) {
         Ok(s) => s,
@@ -743,6 +832,7 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
         let Some(captures) = line_re.captures(line) else {
             continue;
         };
+        let kind = captures.get(1).map(|m| m.as_str()).unwrap_or("");
         let mut name = captures
             .get(2)
             .map(|m| m.as_str())
@@ -754,6 +844,9 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
         // (ambiguous/empty) value drops the entry whole: any truncation could
         // still carry part of a secret. `github "owner/repo"` passes through
         // unchanged.
+        // Keep the RAW value: `is_remote_origin` judges local-ness on it as well as
+        // on the sanitised name (stripping a `user@` can leave a local path).
+        let raw_name = name.clone();
         match sanitize_dep_url(&name) {
             Some(clean) => name = clean,
             None => {
@@ -765,6 +858,33 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
             }
         }
         let version = captures.get(3).map(|m| m.as_str().to_string());
+        // github/git origins have a Git URL, so they ride OSV's URL-keyed
+        // `SwiftURL` matching as `spm` (same as the agent, bar local paths). A `binary`
+        // origin has no Git URL: listed, never scanned. `name` is already
+        // credential-sanitised above, and the url is derived from it, so no
+        // raw (secret-bearing) value ever reaches `url`.
+        let (ecosystem, url) = match kind {
+            // A full URL, not an owner that merely starts with "http"
+            // (`httpswift/swifter`).
+            "github" if name.contains("://") => {
+                if is_remote_origin(&raw_name, &name) {
+                    (Some(ECOSYSTEM_SPM.to_string()), Some(name.clone()))
+                } else {
+                    (None, None) // `github "file:///x"`: a local URL, never scanned
+                }
+            }
+            "github" => (
+                Some(ECOSYSTEM_SPM.to_string()),
+                Some(format!("https://github.com/{name}")),
+            ),
+            // A local-path remote has no registry to resolve it: list only.
+            // Same remote rule as Package.resolved (`is_remote_origin`): a bare
+            // `LocalRepo` / `host/path` is not one OSV could match either.
+            "git" if is_remote_origin(&raw_name, &name) => {
+                (Some(ECOSYSTEM_SPM.to_string()), Some(name.clone()))
+            }
+            _ => (None, None),
+        };
         out.push(DepEntry {
             id: make_dep_id("library", "", &name),
             group: String::new(),
@@ -774,10 +894,8 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
             scope: None,
             type_: "library".to_string(),
             parents: Vec::new(),
-            // Cartfile.resolved doesn't carry an upstream URL for
-            // the github / binary forms (the repo path IS the
-            // identifier); leave None.
-            url: None,
+            url,
+            ecosystem,
         });
     }
     out
@@ -924,8 +1042,9 @@ pub fn parse_otool_output(stdout: &str) -> Vec<DepEntry> {
             type_: "file".to_string(),
             parents: Vec::new(),
             // Vendored frameworks are local binary blobs — no
-            // upstream URL to surface.
+            // upstream URL to surface, and no registry to scan.
             url: None,
+            ecosystem: None,
         });
     }
     entries
@@ -999,6 +1118,10 @@ pub fn merge_dep_entries(sources: Vec<Vec<DepEntry>>, max_entries: usize) -> (Ve
                     //   reliable graph signal.
                     if prev.url.is_none() && entry.url.is_some() {
                         prev.url = entry.url;
+                        // The ecosystem names how that url is looked
+                        // up (cocoapods entry adopting an SPM url must
+                        // become `spm`), so it travels with the url.
+                        prev.ecosystem = entry.ecosystem;
                         // Url + version travel together — the OSV
                         // ecosystem keys vuln scans off
                         // (url, version). When we adopt the incoming
@@ -1713,6 +1836,7 @@ mod tests {
             type_: "library".to_string(),
             parents: Vec::new(),
             url: None,
+            ecosystem: None,
         }
     }
 
@@ -2488,6 +2612,7 @@ mod tests {
                 type_: "library".to_string(),
                 parents: Vec::new(),
                 url: None,
+                ecosystem: Some("spm".to_string()),
             }],
             scope_label: "all".to_string(),
             truncated: false,
@@ -2503,5 +2628,371 @@ mod tests {
         // JSON via skip_serializing_if. (CollectResult's `scope_label`
         // is a different field name and DOES appear.)
         assert!(!json.contains("\"scope\":"));
+        assert!(json.contains("\"ecosystem\":\"spm\""));
+    }
+
+    #[test]
+    fn dep_entry_omits_ecosystem_when_unset() {
+        let mut e = dummy_entry("Foo");
+        let json = serde_json::to_string(&e).unwrap();
+        assert!(!json.contains("ecosystem"));
+        e.ecosystem = Some("cocoapods".to_string());
+        let json = serde_json::to_string(&e).unwrap();
+        assert!(json.contains("\"ecosystem\":\"cocoapods\""));
+    }
+
+    #[test]
+    fn merger_url_promotion_carries_ecosystem_with_the_url() {
+        let mut pods = dummy_entry("Alamofire");
+        pods.ecosystem = Some(ECOSYSTEM_COCOAPODS.to_string());
+        let mut spm =
+            dummy_entry_with_url("Alamofire", "https://github.com/Alamofire/Alamofire.git");
+        spm.ecosystem = Some(ECOSYSTEM_SPM.to_string());
+        let (out, _) = merge_dep_entries(vec![vec![pods], vec![spm]], 100);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].ecosystem.as_deref(), Some("spm"));
+        assert!(out[0].url.is_some());
+    }
+
+    #[test]
+    fn merger_url_promotion_takes_the_incoming_ecosystem_whatever_it_is() {
+        let mut pods = dummy_entry("X");
+        pods.ecosystem = Some(ECOSYSTEM_COCOAPODS.to_string());
+        let incoming = dummy_entry_with_url("X", "https://example.com/x.git"); // no ecosystem
+        let (out, _) = merge_dep_entries(vec![vec![pods], vec![incoming]], 100);
+        assert_eq!(out[0].ecosystem, None);
+        assert!(out[0].url.is_some());
+    }
+
+    #[test]
+    fn merger_spm_first_keeps_spm_ecosystem_over_later_cocoapods() {
+        let mut spm =
+            dummy_entry_with_url("Alamofire", "https://github.com/Alamofire/Alamofire.git");
+        spm.ecosystem = Some(ECOSYSTEM_SPM.to_string());
+        let mut pods = dummy_entry("Alamofire");
+        pods.ecosystem = Some(ECOSYSTEM_COCOAPODS.to_string());
+        let (out, _) = merge_dep_entries(vec![vec![spm], vec![pods]], 100);
+        assert_eq!(out[0].ecosystem.as_deref(), Some("spm"));
+        assert!(out[0].url.is_some());
+    }
+
+    #[test]
+    fn merger_keeps_cocoapods_ecosystem_when_no_url_source_wins() {
+        let mut pods = dummy_entry("Alamofire");
+        pods.ecosystem = Some(ECOSYSTEM_COCOAPODS.to_string());
+        let other = dummy_entry("Alamofire"); // same id, no url, no ecosystem
+        let (out, _) = merge_dep_entries(vec![vec![pods], vec![other]], 100);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].ecosystem.as_deref(), Some("cocoapods"));
+    }
+
+    #[test]
+    fn podfile_lock_entries_are_cocoapods_ecosystem() {
+        let tmp = TempDir::new().unwrap();
+        let path = write_fixture(
+            tmp.path(),
+            "Podfile.lock",
+            "PODS:\n  - Alamofire (5.8.0)\n  - Moya (15.0.0):\n    - Alamofire (~> 5.0)\n\nDEPENDENCIES:\n  - Moya\n",
+        );
+        let entries = parse_podfile_lock(&path);
+        assert_eq!(entries.len(), 2);
+        assert!(entries
+            .iter()
+            .all(|e| e.ecosystem.as_deref() == Some("cocoapods")));
+        let json = serde_json::to_value(&entries[0]).unwrap();
+        assert_eq!(json["ecosystem"], "cocoapods");
+    }
+
+    #[test]
+    fn podfile_lock_external_source_pods_are_not_tagged_for_scanning() {
+        let tmp = TempDir::new().unwrap();
+        let path = write_fixture(
+            tmp.path(),
+            "Podfile.lock",
+            "PODS:\n  - Alamofire (5.0.0)\n  - Dev (1.0.0)\n  - Fork/Core (2.0.0)\n  - Fork/Extra (2.0.0)\n  - Moya (15.0.0)\n  - Trunk (1.0.0)\n\nDEPENDENCIES:\n  - Alamofire (from `https://github.com/me/Alamofire.git`)\n  - Dev (from `../Dev`)\n  - Fork (from `https://x/y.git`)\n  - Moya\n  - Trunk\n\nEXTERNAL SOURCES:\n  Alamofire:\n    :git: https://github.com/me/Alamofire.git\n  Dev:\n    :path: ../Dev\n\nCHECKOUT OPTIONS:\n  Alamofire:\n    :commit: abc\n    :git: https://github.com/me/Alamofire.git\n  Fork:\n    :commit: def\n    :git: https://x/y.git\n\nSPEC CHECKSUMS:\n  Moya: 123\n",
+        );
+        let e = parse_podfile_lock(&path);
+        let eco = |n: &str| e.iter().find(|d| d.name == n).unwrap().ecosystem.clone();
+        assert_eq!(eco("Alamofire"), None);
+        assert_eq!(eco("Dev"), None);
+        assert_eq!(eco("Fork/Core"), None);
+        assert_eq!(eco("Fork/Extra"), None);
+        assert_eq!(eco("Moya").as_deref(), Some("cocoapods"));
+        assert_eq!(eco("Trunk").as_deref(), Some("cocoapods"));
+    }
+
+    #[test]
+    fn package_resolved_v1_v2_v3_entries_are_spm_ecosystem() {
+        let tmp = TempDir::new().unwrap();
+        let pin = |loc_key: &str| {
+            format!(
+                "{{\"identity\":\"swift-nio\",\"{loc_key}\":\"https://github.com/apple/swift-nio.git\",\"state\":{{\"version\":\"2.65.0\"}}}}"
+            )
+        };
+        let v1 = format!(
+            "{{\"object\":{{\"pins\":[{}]}},\"version\":1}}",
+            pin("repositoryURL")
+        );
+        let v2 = format!("{{\"pins\":[{}],\"version\":2}}", pin("location"));
+        let v3 = format!(
+            "{{\"originHash\":\"abc\",\"pins\":[{}],\"version\":3}}",
+            pin("location")
+        );
+        for (i, body) in [v1, v2, v3].iter().enumerate() {
+            let path = write_fixture(tmp.path(), &format!("Package{i}.resolved"), body);
+            let entries = parse_package_resolved(&path);
+            assert_eq!(entries.len(), 1, "v{}", i + 1);
+            assert_eq!(entries[0].ecosystem.as_deref(), Some("spm"), "v{}", i + 1);
+            assert_eq!(
+                entries[0].url.as_deref(),
+                Some("https://github.com/apple/swift-nio.git")
+            );
+        }
+    }
+
+    #[test]
+    fn package_resolved_pin_without_a_usable_url_has_no_ecosystem() {
+        // An `spm` entry with no `url` has no OSV SwiftURL key; the Carthage
+        // path pairs the two, so must this one (a CocoaPods entry for the same
+        // id then stays scannable through the merge).
+        let tmp = TempDir::new().unwrap();
+        let body = r#"{"pins":[
+            {"identity":"no-location","state":{"version":"1.0.0"}},
+            {"identity":"ambiguous","location":"https://host/p?x=1@y","state":{"version":"1.0.0"}},
+            {"identity":"ok","location":"https://github.com/o/ok.git","state":{"version":"1.0.0"}}
+        ],"version":2}"#;
+        let path = write_fixture(tmp.path(), "Package.resolved", body);
+        let e = parse_package_resolved(&path);
+        assert_eq!(e.len(), 3);
+        for d in &e[..2] {
+            assert_eq!((&d.url, &d.ecosystem), (&None, &None), "{}", d.name);
+        }
+        assert_eq!(e[2].ecosystem.as_deref(), Some("spm"));
+        assert!(e[2].url.is_some());
+    }
+
+    #[test]
+    fn cartfile_github_and_git_are_spm_with_url_binary_has_none() {
+        let tmp = TempDir::new().unwrap();
+        let path = write_fixture(
+            tmp.path(),
+            "Cartfile.resolved",
+            "github \"ReactiveCocoa/ReactiveCocoa\" \"v2.3.1\"\n\
+             github \"https://github.com/o/r\" \"1.0\"\n\
+             git \"https://example.com/private.git\" \"1.0.0\"\n\
+             binary \"https://example.com/MyBin.json\" \"1.0.0\"\n\
+             github \"httpswift/swifter\" \"1.5.0\"\n\
+             git \"/local/repo\" \"1.0\"\n\
+             git \"file:///local/repo2\" \"1.0\"\n\
+             git \"../LocalRepo\" \"1.0\"\n\
+             git \"/Users/me/lib@v2/Foo\" \"1.0\"\n\
+             git \"FILE:///repo\" \"1.0\"\n\
+             git \"~/repo\" \"1.0\"\n\
+             git \"git@ab.cd:x\" \"1.0\"\n\
+             github \"http://ghe.host/o/r\" \"1.0\"\n\
+             github \"git@ghe.host:o/r\" \"1.0\"\n\
+             git \"BareLocalRepo\" \"1.0\"\n",
+        );
+        let e = parse_cartfile_resolved(&path);
+        assert_eq!(e.len(), 15);
+        assert_eq!(
+            e[4].url.as_deref(),
+            Some("https://github.com/httpswift/swifter")
+        );
+        assert_eq!(e[4].ecosystem.as_deref(), Some("spm"));
+        for local in &e[5..11] {
+            assert_eq!((&local.ecosystem, &local.url), (&None, &None));
+        }
+        // An scp-style remote is not mistaken for a local path.
+        assert_eq!(e[11].ecosystem.as_deref(), Some("spm"));
+        assert!(e[11].url.is_some());
+        // A `github` origin that is already a URL (any scheme) is not re-prefixed.
+        assert_eq!(e[12].url.as_deref(), Some("http://ghe.host/o/r"));
+        assert_eq!(e[13].url.as_deref(), Some("ssh://ghe.host/o/r"));
+        // A scheme-less, non-scp `git` name is no remote: neither field.
+        assert_eq!((&e[14].ecosystem, &e[14].url), (&None, &None));
+        assert_eq!(e[0].ecosystem.as_deref(), Some("spm"));
+        assert_eq!(
+            e[0].url.as_deref(),
+            Some("https://github.com/ReactiveCocoa/ReactiveCocoa")
+        );
+        assert_eq!(e[1].ecosystem.as_deref(), Some("spm"));
+        assert_eq!(e[1].url.as_deref(), Some("https://github.com/o/r"));
+        assert_eq!(e[2].ecosystem.as_deref(), Some("spm"));
+        assert_eq!(e[2].url.as_deref(), Some("https://example.com/private.git"));
+        assert_eq!(e[3].ecosystem, None);
+        assert_eq!(e[3].url, None);
+        let json = serde_json::to_string(&e[3]).unwrap();
+        assert!(!json.contains("ecosystem") && !json.contains("\"url\""));
+    }
+
+    #[test]
+    fn cartfile_git_url_with_credentials_is_sanitised_in_name_and_url() {
+        let tmp = TempDir::new().unwrap();
+        let path = write_fixture(
+            tmp.path(),
+            "Cartfile.resolved",
+            "git \"https://user:s3cr3t@example.com/org/repo.git?token=abc#frag\" \"1.0\"\n\
+             git \"git@example.com:org/other.git\" \"2.0\"\n\
+             github \"https://tok@github.com/o/r\" \"3.0\"\n",
+        );
+        let e = parse_cartfile_resolved(&path);
+        assert_eq!(e.len(), 3);
+        assert_eq!(
+            e[0].url.as_deref(),
+            Some("https://example.com/org/repo.git")
+        );
+        assert_eq!(e[1].url.as_deref(), Some("ssh://example.com/org/other.git"));
+        assert_eq!(e[2].url.as_deref(), Some("https://github.com/o/r"));
+        for d in &e {
+            assert_eq!(d.ecosystem.as_deref(), Some("spm"));
+            let json = serde_json::to_string(d).unwrap();
+            for secret in ["s3cr3t", "token=abc", "frag", "tok@", "git@"] {
+                // Static message: never interpolate the value or the JSON,
+                // they are the very thing that must not appear.
+                assert!(!json.contains(secret), "a credential reached the output");
+            }
+        }
+    }
+
+    #[test]
+    fn cartfile_at_in_remote_path_is_never_emitted_with_a_wrong_host() {
+        // `https://host/org/pkg@1.0.git` used to become `https://1.0.git`
+        // (host lost, then shipped with ecosystem spm). The `@` after the
+        // first `/` is ambiguous: the entry must not carry a different host.
+        let tmp = TempDir::new().unwrap();
+        let path = write_fixture(
+            tmp.path(),
+            "Cartfile.resolved",
+            "git \"https://host/org/pkg@1.0.git\" \"1.0\"\n\
+             git \"https://host/org/ok.git\" \"2.0\"\n",
+        );
+        let e = parse_cartfile_resolved(&path);
+        for d in &e {
+            assert!(
+                !d.name.contains("1.0.git") && d.url.as_deref() != Some("https://1.0.git"),
+                "wrong host emitted: {}",
+                d.name
+            );
+        }
+        let ok = e.iter().find(|d| d.name.ends_with("ok.git")).unwrap();
+        assert_eq!(ok.url.as_deref(), Some("https://host/org/ok.git"));
+        assert_eq!(ok.ecosystem.as_deref(), Some("spm"));
+    }
+
+    #[test]
+    fn cartfile_local_paths_with_at_stay_distinct_and_unscanned() {
+        let tmp = TempDir::new().unwrap();
+        let path = write_fixture(
+            tmp.path(),
+            "Cartfile.resolved",
+            "git \"/Users/me/lib@v2/Foo\" \"1.0\"\n\
+             git \"/Users/me/other@v2/Foo\" \"1.0\"\n\
+             git \"C:\\\\dev\\\\lib\" \"1.0\"\n",
+        );
+        let e = parse_cartfile_resolved(&path);
+        assert_eq!(e.len(), 3);
+        assert_ne!(e[0].id, e[1].id);
+        assert_eq!(e[0].name, "/Users/me/lib@v2/Foo");
+        assert_eq!(e[1].name, "/Users/me/other@v2/Foo");
+        for d in &e {
+            assert_eq!((&d.ecosystem, &d.url), (&None, &None), "{}", d.name);
+        }
+    }
+
+    #[test]
+    fn cartfile_value_that_sanitises_into_a_local_path_is_unscanned() {
+        let tmp = TempDir::new().unwrap();
+        let path = write_fixture(
+            tmp.path(),
+            "Cartfile.resolved",
+            "git \"x@~/repo\" \"1.0\"\n\
+             git \"file:me@repo\" \"1.0\"\n\
+             git \"file:x@ssh://h/p\" \"1.0\"\n\
+             git \"git+file:///Users/me/a\" \"1.0\"\n\
+             git \"x@file:///p/a\" \"1.0\"\n\
+             git \" file:x@ssh://h/p\" \"1.0\"\n\
+             github \"file:///x/y\" \"1.0\"\n\
+             github \"git+file:///x/z\" \"1.0\"\n\
+             git \"/Users/me/x@ssh://h/p\" \"1.0\"\n",
+        );
+        let e = parse_cartfile_resolved(&path);
+        assert_eq!(e.len(), 9, "{e:?}");
+        for d in e {
+            assert_eq!((&d.ecosystem, &d.url), (&None, &None), "{}", d.name);
+        }
+    }
+
+    #[test]
+    fn package_resolved_branch_and_revision_pins_are_listed_but_not_scanned() {
+        let tmp = TempDir::new().unwrap();
+        let body = r#"{"pins":[
+            {"identity":"br","location":"https://github.com/o/br.git","state":{"branch":"main","revision":"abc"}},
+            {"identity":"rev","location":"https://github.com/o/rev.git","state":{"revision":"0123456789abcdef0123456789abcdef01234567"}},
+            {"identity":"rel","location":"https://github.com/o/rel.git","state":{"version":"1.2.3","revision":"abc"}}
+        ],"version":2}"#;
+        let path = write_fixture(tmp.path(), "Package.resolved", body);
+        let e = parse_package_resolved(&path);
+        assert_eq!(e.len(), 3);
+        assert_eq!(e[0].version.as_deref(), Some("main"));
+        assert_eq!(e[0].url.as_deref(), Some("https://github.com/o/br.git"));
+        assert_eq!(e[0].ecosystem, None);
+        assert_eq!(e[1].ecosystem, None);
+        assert!(e[1].url.is_some());
+        assert_eq!(e[2].version.as_deref(), Some("1.2.3"));
+        assert_eq!(e[2].ecosystem.as_deref(), Some("spm"));
+    }
+
+    #[test]
+    fn package_resolved_local_and_registry_pins_have_no_ecosystem() {
+        let tmp = TempDir::new().unwrap();
+        let body = r#"{"pins":[
+            {"identity":"loc","kind":"localSourceControl","location":"/Users/me/localpkg","state":{"version":"1.0.0"}},
+            {"identity":"loc2","kind":"localSourceControl","location":"file:///Users/me/pkg2","state":{"version":"1.0.0"}},
+            {"identity":"loc4","location":"git+file:///Users/me/a","state":{"version":"1.0.0"}},
+            {"identity":"loc7","location":" file:x@ssh://h/p","state":{"version":"1.0.0"}},
+            {"identity":"loc5","location":"file:x@ssh://h/p","state":{"version":"1.0.0"}},
+            {"identity":"loc6","location":"/Users/me/x@ssh://h/p","state":{"version":"1.0.0"}},
+            {"identity":"loc3","location":"file:me@repo","state":{"version":"1.0.0"}},
+            {"identity":"reg","kind":"registry","location":"mona.LinkedList","state":{"version":"1.0.0"}}
+        ],"version":2}"#;
+        let path = write_fixture(tmp.path(), "Package.resolved", body);
+        let e = parse_package_resolved(&path);
+        assert_eq!(e.len(), 8);
+        for d in &e {
+            assert_eq!((&d.ecosystem, &d.url), (&None, &None), "{}", d.name);
+        }
+    }
+
+    #[test]
+    fn local_spm_pin_does_not_displace_a_cocoapods_entry_in_the_merge() {
+        let tmp = TempDir::new().unwrap();
+        let pods = write_fixture(
+            tmp.path(),
+            "Podfile.lock",
+            "PODS:\n  - lottie-ios (4.4.0)\n\nDEPENDENCIES:\n  - lottie-ios\n",
+        );
+        let spm = write_fixture(
+            tmp.path(),
+            "Package.resolved",
+            r#"{"pins":[{"identity":"lottie-ios","kind":"localSourceControl","location":"/Users/me/lottie-ios","state":{"version":"abc"}}],"version":2}"#,
+        );
+        let (out, _) = merge_dep_entries(
+            vec![parse_podfile_lock(&pods), parse_package_resolved(&spm)],
+            100,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].ecosystem.as_deref(), Some("cocoapods"));
+        assert_eq!(out[0].version.as_deref(), Some("4.4.0"));
+        assert_eq!(out[0].url, None);
+    }
+
+    #[test]
+    fn otool_vendored_entries_have_no_ecosystem() {
+        let out =
+            "x:\n\t@rpath/Foo.framework/Foo (compatibility version 1.0.0, current version 1.0.0)\n";
+        let entries = parse_otool_output(out);
+        assert_eq!(entries.len(), 1);
+        assert!(entries.iter().all(|e| e.ecosystem.is_none()));
     }
 }
