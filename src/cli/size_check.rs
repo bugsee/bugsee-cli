@@ -468,13 +468,17 @@ async fn fetch_baseline(
     app_token: &str,
     package_id: &str,
     build_configuration: &str,
+    build_uuid: &str,
     policy: RetryPolicy,
 ) -> Option<Baseline> {
+    // The server answers a blank `exclude_uuid` with 400, so send it only when
+    // there is one. The build being registered must not be its own baseline.
+    let build_uuid = build_uuid.trim();
     let q = BaselineQuery {
         package_id,
         format: "ipa",
         build_configuration,
-        exclude_uuid: None,
+        exclude_uuid: (!build_uuid.is_empty()).then_some(build_uuid),
     };
     match lookup_baseline(endpoint, app_token, &q, policy).await {
         Lookup::Response { build: Some(b) } => Baseline::from_build(&b),
@@ -496,6 +500,7 @@ pub async fn prepare(
     app_token: &str,
     package_id: Option<&str>,
     build_configuration: &str,
+    build_uuid: &str,
 ) -> Option<Prepared> {
     prepare_with(
         env,
@@ -503,6 +508,7 @@ pub async fn prepare(
         app_token,
         package_id,
         build_configuration,
+        build_uuid,
         advisory_policy(),
     )
     .await
@@ -524,6 +530,7 @@ async fn prepare_with(
     app_token: &str,
     package_id: Option<&str>,
     build_configuration: &str,
+    build_uuid: &str,
     policy: RetryPolicy,
 ) -> Option<Prepared> {
     if !env_truthy(env, "BUGSEE_SIZE_CHECK_ENABLED") {
@@ -541,14 +548,22 @@ async fn prepare_with(
             return None;
         }
     };
-    let baseline =
-        match fetch_baseline(endpoint, app_token, package_id, build_configuration, policy).await {
-            Some(b) => b,
-            None => {
-                tracing::info!("Bugsee: size-check skipped — no baseline available");
-                return None;
-            }
-        };
+    let baseline = match fetch_baseline(
+        endpoint,
+        app_token,
+        package_id,
+        build_configuration,
+        build_uuid,
+        policy,
+    )
+    .await
+    {
+        Some(b) => b,
+        None => {
+            tracing::info!("Bugsee: size-check skipped — no baseline available");
+            return None;
+        }
+    };
     Some(Prepared {
         thresholds,
         baseline,
@@ -876,7 +891,7 @@ mod tests {
             ("BUGSEE_SIZE_CHECK_ENABLED", "1"),
             ("BUGSEE_SIZE_CHECK_FAIL_PCT", "10"),
         ]);
-        let p = prepare(&env, &server.uri(), "TKN", Some("com.x"), "Release").await;
+        let p = prepare(&env, &server.uri(), "TKN", Some("com.x"), "Release", "").await;
         assert!(p.is_none());
     }
 
@@ -967,14 +982,30 @@ mod tests {
     async fn prepare_skips_when_master_switch_off() {
         let env = env_of(&[("BUGSEE_SIZE_CHECK_FAIL_PCT", "10")]);
         // No BUGSEE_SIZE_CHECK_ENABLED → skip without any network.
-        let p = prepare(&env, "http://127.0.0.1:1", "TKN", Some("com.x"), "Release").await;
+        let p = prepare(
+            &env,
+            "http://127.0.0.1:1",
+            "TKN",
+            Some("com.x"),
+            "Release",
+            "",
+        )
+        .await;
         assert!(p.is_none());
     }
 
     #[tokio::test]
     async fn prepare_skips_when_no_thresholds() {
         let env = env_of(&[("BUGSEE_SIZE_CHECK_ENABLED", "1")]);
-        let p = prepare(&env, "http://127.0.0.1:1", "TKN", Some("com.x"), "Release").await;
+        let p = prepare(
+            &env,
+            "http://127.0.0.1:1",
+            "TKN",
+            Some("com.x"),
+            "Release",
+            "",
+        )
+        .await;
         assert!(p.is_none());
     }
 
@@ -984,7 +1015,7 @@ mod tests {
             ("BUGSEE_SIZE_CHECK_ENABLED", "1"),
             ("BUGSEE_SIZE_CHECK_FAIL_PCT", "10"),
         ]);
-        let p = prepare(&env, "http://127.0.0.1:1", "TKN", None, "Release").await;
+        let p = prepare(&env, "http://127.0.0.1:1", "TKN", None, "Release", "").await;
         assert!(p.is_none());
     }
 
@@ -1009,7 +1040,7 @@ mod tests {
             ("BUGSEE_SIZE_CHECK_FAIL_PCT", "10"),
         ]);
         let uri = server.uri();
-        let p = prepare(&env, &uri, "TKN", Some("com.example.app"), "Release")
+        let p = prepare(&env, &uri, "TKN", Some("com.example.app"), "Release", "")
             .await
             .expect("prepared");
         // The fetched baseline drives a FAIL on +30% growth.
@@ -1032,7 +1063,7 @@ mod tests {
             ("BUGSEE_SIZE_CHECK_FAIL_PCT", "10"),
         ]);
         let uri = server.uri();
-        let p = prepare(&env, &uri, "TKN", Some("com.example.app"), "Release").await;
+        let p = prepare(&env, &uri, "TKN", Some("com.example.app"), "Release", "").await;
         assert!(p.is_none(), "a null baseline build must skip the check");
     }
 
@@ -1057,6 +1088,7 @@ mod tests {
             "TKN",
             Some("com.example.app"),
             "Release",
+            "",
             RetryPolicy::fast(3),
         )
         .await;
@@ -1078,10 +1110,71 @@ mod tests {
             ("BUGSEE_SIZE_CHECK_FAIL_PCT", "10"),
         ]);
         let uri = server.uri();
-        let p = prepare(&env, &uri, "TKN", Some("com.example.app"), "Release").await;
+        let p = prepare(&env, &uri, "TKN", Some("com.example.app"), "Release", "").await;
         assert!(
             p.is_none(),
             "a legacy build with no artifact_size must skip"
         );
+    }
+
+    fn size_env() -> HashMap<String, String> {
+        env_of(&[
+            ("BUGSEE_SIZE_CHECK_ENABLED", "1"),
+            ("BUGSEE_SIZE_CHECK_FAIL_PCT", "10"),
+        ])
+    }
+
+    #[tokio::test]
+    async fn prepare_sends_the_build_uuid_as_exclude_uuid() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/apps/TKN/builds/baseline"))
+            .and(wiremock::matchers::query_param("exclude_uuid", "ABC-123"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true, "result": { "build": { "artifact_size": 1000 } }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let p = prepare(
+            &size_env(),
+            &server.uri(),
+            "TKN",
+            Some("com.x"),
+            "Release",
+            "ABC-123",
+        )
+        .await;
+        assert!(p.is_some());
+    }
+
+    #[tokio::test]
+    async fn prepare_omits_exclude_uuid_when_blank() {
+        for blank in ["", "   "] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/v2/apps/TKN/builds/baseline"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "ok": true, "result": { "build": { "artifact_size": 1000 } }
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            prepare(
+                &size_env(),
+                &server.uri(),
+                "TKN",
+                Some("com.x"),
+                "Release",
+                blank,
+            )
+            .await;
+            let reqs = server.received_requests().await.unwrap();
+            assert!(
+                !reqs[0].url.query().unwrap_or("").contains("exclude_uuid"),
+                "blank uuid must not be sent (server answers 400): {:?}",
+                reqs[0].url
+            );
+        }
     }
 }
