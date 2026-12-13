@@ -550,20 +550,28 @@ pub fn parse_package_resolved(path: &Path) -> Vec<DepEntry> {
 pub(crate) fn sanitize_dep_url(raw: &str) -> Option<String> {
     let raw = raw.trim();
     let scheme_split = raw.split_once("://");
+    // Whatever precedes `://` is echoed back, so it must be a real RFC 3986
+    // scheme; anything else (`u:SECRET@h/x://y`) may carry credentials.
+    if let Some((sc, _)) = scheme_split {
+        let ok = sc.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && sc
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if !ok {
+            return None;
+        }
+    }
     // Offset where the authority (or scp head) starts.
     let start = scheme_split.map_or(0, |(sc, _)| sc.len() + 3);
     let Some(cut) = raw.find(['#', '?']) else {
         return sanitize_cut(raw, scheme_split.map(|(sc, _)| sc), start);
     };
-    // `?`/`#` before the first `/`, then an `@` before the next `/`: the
-    // cut sits inside userinfo (`https://SE?CRET@h/x`) -> ambiguous.
+    // `?`/`#` before the first `/` and an `@` anywhere after it: the cut
+    // sits inside userinfo (`https://SE?CRET@h/x`, or even
+    // `https://SE?CR/ET@h/x` with a raw `/` after it) -> ambiguous.
     let first_slash = raw[start.min(raw.len())..].find('/').map(|i| i + start);
-    if first_slash.is_none_or(|f| cut < f) {
-        let tail = &raw[cut..];
-        let tail = &tail[..tail.find('/').unwrap_or(tail.len())];
-        if tail.contains('@') {
-            return None;
-        }
+    if first_slash.is_none_or(|f| cut < f) && raw[cut..].contains('@') {
+        return None;
     }
     sanitize_cut(&raw[..cut], scheme_split.map(|(sc, _)| sc), start)
 }
@@ -1139,7 +1147,16 @@ mod tests {
 
     #[test]
     fn sanitize_malformed_never_leaks() {
-        assert_eq!(san("1ht!tp://tok3n@host/x"), Some("1ht!tp://host/x".into()));
+        // a "scheme" that is not RFC 3986 may carry credentials: omitted
+        for raw in [
+            "1ht!tp://tok3n@host/x",
+            "u:SECRET@host:org/repo://x",
+            "SECRET@h/x://y",
+            "tok@github.com/a/b://c",
+            "a?b://x",
+        ] {
+            assert_eq!(san(raw), None, "{raw}");
+        }
         assert_eq!(san(""), None);
         assert_eq!(san("   "), None);
         assert_eq!(san("?token=abc"), None);
@@ -1150,6 +1167,7 @@ mod tests {
             "https://user:SECRET@h/x?k=SECRET#SECRET",
             "SECRET@h:o/r",
             "1ht!tp://SECRET@h/x",
+            "u:SECRET@host:org/repo://x",
             "https://u:SE/CRET@h/x",
             "https://us/ER@h/x",
             "https://user/name:SECRET@h/x",
@@ -1188,6 +1206,10 @@ mod tests {
             "https://user:SE#CRET@h/x",
             "https://user:pa#ss@github.com/org/repo.git",
             "https://user:pa?ss@github.com/org/repo.git",
+            "https://u:SE?CR/ET@h/x",
+            "https://u:SE#CR/ET@h/x",
+            "https://SE?x/y@h/x",
+            "user:SE?CR/ET@h:o/r",
             "SE?CRET@h:o/r",
         ] {
             assert_eq!(san(raw), None, "{raw}");
