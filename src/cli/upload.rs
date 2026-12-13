@@ -127,6 +127,15 @@ pub enum UploadCommand {
         /// Pack the upload ZIP but skip registration + all network I/O.
         #[arg(long)]
         dry_run: bool,
+
+        /// Print a machine-readable outcome on stdout (one JSON object) instead of the bare build id:
+        /// `{"build_registered":bool,"build_id":str|null,"sidecar_failures":[{"sidecar","reason"}],
+        /// "dry_run":bool}` (`sidecar` is `"dependencies"` or `"timings"`; printed only on exit 0 -- on any
+        /// error stdout is empty). A sidecar (deps/timings) failure after a successful registration still
+        /// exits 0 -- the build IS registered -- and is listed here, so a caller never has to parse
+        /// stderr nor retry (a second registration POST can double-register).
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -230,6 +239,7 @@ pub async fn dispatch(
             chunked,
             out,
             dry_run,
+            json,
         } => {
             let strategy = compress::resolve_strategy(no_zstd, zstd_level)?;
             if out.is_some() && !dry_run {
@@ -289,14 +299,50 @@ pub async fn dispatch(
                 dry_run,
                 out: out.as_deref(),
             };
-            if let build::Outcome::Uploaded { build_id, .. } =
-                build::run(params, RetryPolicy::default()).await?
-            {
-                // stdout carries the build id so the producer can correlate.
-                println!("{build_id}");
+            let outcome = build::run(params, RetryPolicy::default()).await?;
+            // stdout carries the build id (or, with --json, the full outcome) so the producer
+            // can correlate.
+            if let Some(line) = render_build_outcome(&outcome, json) {
+                println!("{line}");
             }
             Ok(())
         }
+    }
+}
+
+/// What `upload build` prints on stdout. Plain mode keeps the historical bare build id (nothing for
+/// `--dry-run`); `--json` always prints one object -- field names are a public contract.
+fn render_build_outcome(outcome: &build::Outcome, json: bool) -> Option<String> {
+    match (outcome, json) {
+        (build::Outcome::Uploaded { build_id, .. }, false) => Some(build_id.clone()),
+        (build::Outcome::DryRun, false) => None,
+        (
+            build::Outcome::Uploaded {
+                build_id,
+                sidecar_failures,
+            },
+            true,
+        ) => Some(
+            serde_json::json!({
+                "build_registered": true,
+                "build_id": build_id,
+                "sidecar_failures": sidecar_failures
+                    .iter()
+                    .map(|f| serde_json::json!({ "sidecar": f.sidecar, "reason": f.reason }))
+                    .collect::<Vec<_>>(),
+                "dry_run": false,
+            })
+            .to_string(),
+        ),
+        (build::Outcome::DryRun, true) => Some(
+            serde_json::json!({
+                "build_registered": false,
+                "build_id": null,
+                "sidecar_failures": [],
+                "dry_run": true,
+            })
+            .to_string(),
+        ),
     }
 }
 
@@ -328,6 +374,52 @@ fn parse_sidecar(spec: &str) -> anyhow::Result<(String, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn uploaded(failures: Vec<build::SidecarFailure>) -> build::Outcome {
+        build::Outcome::Uploaded {
+            build_id: "b1".into(),
+            sidecar_failures: failures,
+        }
+    }
+
+    #[test]
+    fn plain_outcome_is_the_bare_build_id_or_nothing() {
+        assert_eq!(
+            render_build_outcome(&uploaded(vec![]), false).as_deref(),
+            Some("b1")
+        );
+        assert_eq!(render_build_outcome(&build::Outcome::DryRun, false), None);
+    }
+
+    #[test]
+    fn json_outcome_reports_registration_and_sidecar_failures() {
+        let f = build::SidecarFailure {
+            sidecar: "timings",
+            reason: "boom".into(),
+        };
+        let v: serde_json::Value =
+            serde_json::from_str(&render_build_outcome(&uploaded(vec![f]), true).unwrap()).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"build_registered": true, "build_id": "b1",
+                "sidecar_failures": [{"sidecar": "timings", "reason": "boom"}], "dry_run": false})
+        );
+        let clean: serde_json::Value =
+            serde_json::from_str(&render_build_outcome(&uploaded(vec![]), true).unwrap()).unwrap();
+        assert_eq!(clean["sidecar_failures"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn json_dry_run_is_not_registered() {
+        let v: serde_json::Value =
+            serde_json::from_str(&render_build_outcome(&build::Outcome::DryRun, true).unwrap())
+                .unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"build_registered": false, "build_id": null,
+                "sidecar_failures": [], "dry_run": true})
+        );
+    }
 
     #[test]
     fn parse_sidecar_accepts_clean_name() {
