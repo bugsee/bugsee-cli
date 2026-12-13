@@ -17,11 +17,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   an `@` after the first slash (a path such as `/org/pkg@1.0.git`, an unencoded `/` in a password,
   or a query such as `?email=a@b`) or after a `#`/`?` before it is ambiguous, so the `url` is
   omitted, never guessed; otherwise the fragment, the query and the userinfo (up to the last `@`
-  in the authority) are cut. A Cartfile `git "<url>"` / `binary "<url>"` line, whose URL becomes
+  in the authority) are cut (a scheme-less `tok@host/x` becomes `host/x`). A Cartfile `git "<url>"` / `binary "<url>"` line, whose URL becomes
   the dependency `name`/`id`, is sanitised the same way when it contains `:`, `@`, `?` or `#`
   (an unsanitisable value drops that entry rather than risk a partial secret; a `user@host:org/repo`
-  name becomes `ssh://host/org/repo` and shows as a new dependency id once). A Cartfile local
-  path (`/abs`, `./rel`, `~/x`, `C:/x`) is kept verbatim, so `/Users/me/lib@v2/Foo` and
+  name becomes `ssh://host/org/repo` and shows as a new dependency id once). A local path (`/abs`, `./rel`, `~/x`,
+  `C:/x`, or anything with a backslash) only has its query and fragment cut, so `/Users/me/lib@v2/Foo` and
   `/Users/me/other@v2/Foo` stay distinct.
 
 ## [0.9.0] - 2026-11-04

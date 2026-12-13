@@ -541,11 +541,14 @@ pub fn parse_package_resolved(path: &Path) -> Vec<DepEntry> {
 /// fragment and query cut, result `ssh://host/path` (leading `/` of the
 /// path removed, no `user@`).
 ///
+/// Local paths (`/abs`, `./rel`, `../rel`, `~/x`, `C:/x`, anything with a
+/// backslash): no userinfo stripping and no ambiguity test; only the
+/// fragment and query are cut.
+///
 /// Fail-closed additions: a non-RFC-3986 scheme before `://`, a leading
 /// `//`, and an scp-style `user:password@host:...` yield `None`; the
-/// `@`-ambiguity test also runs on scp values; a value containing a
-/// backslash (Windows path) is returned as is apart from query/fragment.
-/// Also `None`: an empty result or an empty host.
+/// `@`-ambiguity test also runs on scp values. Also `None`: an empty
+/// result or an empty host.
 pub(crate) fn sanitize_dep_url(raw: &str) -> Option<String> {
     let raw = raw.trim();
     if raw.starts_with("//") {
@@ -563,7 +566,9 @@ pub(crate) fn sanitize_dep_url(raw: &str) -> Option<String> {
         }
     }
     let cut_at = |s: &str| s.find(['#', '?']).unwrap_or(s.len());
-    if scheme_split.is_none() && raw.contains('\\') {
+    // Local paths (and Windows backslash values): no userinfo, no ambiguity
+    // test; only query/fragment are cut, so `lib@v2` / `other@v2` stay distinct.
+    if scheme_split.is_none() && is_local_path(raw) {
         let s = &raw[..cut_at(raw)];
         return (!s.is_empty()).then(|| s.to_string());
     }
@@ -702,7 +707,7 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
             .to_string();
         // `git "<url>"` / `binary "<url>"` put the URL in the name slot;
         // it must not carry credentials or a query into `name`/`id`.
-        if !is_local_path(&name) && name.contains(['@', '?', '#', ':']) {
+        if name.contains(['@', '?', '#', ':']) {
             // An unsanitisable (ambiguous/empty) value is dropped whole:
             // any truncation could still carry part of a secret.
             match sanitize_dep_url(&name) {
@@ -1288,7 +1293,7 @@ mod tests {
         ] {
             assert_eq!(san(raw), None, "{raw}");
         }
-        // `@` only in the query/fragment: just cut.
+        // `@` in the query/fragment (after the first slash): ambiguous, omitted.
         // `@` only after a real path + query/fragment is also omitted (the
         // cut cannot be told apart from a secret containing `?`/`#`).
         for raw in [
@@ -1308,18 +1313,18 @@ mod tests {
     }
 
     #[test]
-    fn local_paths_with_at_keep_distinct_cartfile_names() {
-        // The sanitiser omits a path `@` (ambiguous); a Cartfile local origin
-        // bypasses it, so two such paths keep distinct names/ids.
-        assert_eq!(san("/Users/me/lib@v2/Foo"), None);
-        for p in [
-            "/Users/me/lib@v2/Foo",
-            "./a@b/c",
-            "~/a@b",
-            "C:/a@b/c",
-            "C:\\a@b\\c",
+    fn local_paths_are_cut_only_and_stay_distinct() {
+        for (raw, want) in [
+            ("/Users/me/lib@v2/Foo", "/Users/me/lib@v2/Foo"),
+            ("/Users/me/other@v2/Foo", "/Users/me/other@v2/Foo"),
+            ("./a@b/c?x=1#f", "./a@b/c"),
+            ("~/a@b", "~/a@b"),
+            ("C:/a@b/c", "C:/a@b/c"),
+            ("C:\\a@b\\c", "C:\\a@b\\c"),
+            ("/x/y?token=SECRET", "/x/y"),
         ] {
-            assert!(is_local_path(p), "{p}");
+            assert!(is_local_path(raw), "{raw}");
+            assert_eq!(san(raw).as_deref(), Some(want), "{raw}");
         }
         for p in ["u:SECRET@host/x", "https://h/x", "host:org/r", "tok@host/x"] {
             assert!(!is_local_path(p), "{p}");
@@ -1332,7 +1337,7 @@ mod tests {
         let p = dir.path().join("Cartfile.resolved");
         std::fs::write(
             &p,
-            "git \"/Users/me/lib@v2/Foo\" \"8.0\"\ngit \"/Users/me/other@v2/Foo\" \"8.0\"\ngit \"https://host/org/pkg@1.0.git\" \"9.0\"\ngit \"github.com:org/q.git\" \"7.0\"\ngit \"github.com:org/q.git?token=x\" \"7.0\"\ngit \"https://h/x#a@b\" \"4.0\"\ngit \"https://user:SECRET@\" \"6.0\"\ngit \"https://user:SE#CRET@h/x\" \"6.0\"\ngit \"https://user:12?SECRET@h/x\" \"6.0\"\ngit \"SE?CRET@host:o/r\" \"6.0\"\ngit \"host:org/r.git?private_token=SECRET\" \"5.0\"\ngit \"user:tok@host:org/scp.git\" \"3.0\"\ngit \"https://user:tok@host/org/repo.git?t=1\" \"1.0\"\nbinary \"https://tok@host/x.json\" \"2.0\"\n",
+            "git \"/Users/me/lib@v2/Foo?token=SECRET\" \"8.0\"\ngit \"/Users/me/other@v2/Foo\" \"8.0\"\ngit \"https://host/org/pkg@1.0.git\" \"9.0\"\ngit \"github.com:org/q.git\" \"7.0\"\ngit \"github.com:org/q.git?token=x\" \"7.0\"\ngit \"https://h/x#a@b\" \"4.0\"\ngit \"https://user:SECRET@\" \"6.0\"\ngit \"https://user:SE#CRET@h/x\" \"6.0\"\ngit \"https://user:12?SECRET@h/x\" \"6.0\"\ngit \"SE?CRET@host:o/r\" \"6.0\"\ngit \"host:org/r.git?private_token=SECRET\" \"5.0\"\ngit \"user:tok@host:org/scp.git\" \"3.0\"\ngit \"https://user:tok@host/org/repo.git?t=1\" \"1.0\"\nbinary \"https://tok@host/x.json\" \"2.0\"\n",
         )
         .unwrap();
         let e = parse_cartfile_resolved(&p);
