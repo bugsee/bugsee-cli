@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- **`xcode post-action` size check: send `exclude_uuid` on the baseline request (#123).** The uuid of the
+  build about to be registered is now passed as `exclude_uuid` (only when non-blank; the server answers a
+  blank value with 400), so a CI re-run of a build that failed its size check no longer picks up its own
+  first attempt as the baseline (zero growth, silent pass). This holds when the main executable's
+  `LC_UUID` is readable; with the random fallback uuid a re-run cannot match its first attempt. `build size-check` already forwards
+  `--exclude-uuid`.
+
 ### Added
 - **`build baseline` and `build size-check`: the size check for every artefact format (#121).** The check
   was reachable only through `xcode post-action` (and hardcoded `format=ipa`), so the JavaScript bundler

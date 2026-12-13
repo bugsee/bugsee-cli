@@ -1175,6 +1175,7 @@ async fn run_post_action_inner(
         app_token,
         bundle.package_id.as_deref(),
         config,
+        &build_uuid,
     )
     .await;
 
@@ -3772,6 +3773,64 @@ mod tests {
         run_post_action(&env, &endpoint, Some("TKN"))
             .await
             .expect("an under-threshold size check must not fail the build");
+    }
+
+    /// The baseline lookup carries the uuid of the build about to be registered
+    /// as `exclude_uuid` (a CI re-run must not compare with itself), and it is
+    /// the SAME uuid the registration then sends.
+    #[tokio::test]
+    async fn post_action_size_check_excludes_the_build_being_registered() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (archive, srcroot, dsym_dir) = size_check_archive(tmp.path());
+        Mock::given(method("GET"))
+            .and(path("/v2/apps/TKN/builds/baseline"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "result": { "build": { "artifact_size": 1_000_000_000, "version": "2.9" } }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/apps/TKN/builds"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true, "result": { "build_id": "b1" }
+            })))
+            .mount(&server)
+            .await;
+        let env = env_of(&[
+            ("ACTION", "install"),
+            ("ARCHIVE_PATH", archive.to_str().unwrap()),
+            ("CONFIGURATION", "Release"),
+            ("SRCROOT", srcroot.to_str().unwrap()),
+            ("DWARF_DSYM_FOLDER_PATH", dsym_dir.to_str().unwrap()),
+            ("BUGSEE_SIZE_CHECK_ENABLED", "1"),
+            ("BUGSEE_SIZE_CHECK_FAIL_BYTES", "1"),
+        ]);
+        run_post_action(&env, &server.uri(), Some("TKN"))
+            .await
+            .unwrap();
+
+        let reqs = server.received_requests().await.unwrap();
+        let baseline = reqs
+            .iter()
+            .find(|r| r.url.path().ends_with("/builds/baseline"))
+            .expect("baseline request");
+        let excluded = baseline
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "exclude_uuid")
+            .map(|(_, v)| v.into_owned())
+            .expect("exclude_uuid sent");
+        assert!(!excluded.trim().is_empty());
+        let post = reqs
+            .iter()
+            .find(|r| r.method.as_str() == "POST" && r.url.path() == "/v2/apps/TKN/builds")
+            .expect("registration request");
+        assert!(
+            String::from_utf8_lossy(&post.body).contains(&excluded),
+            "registration must carry the excluded uuid {excluded}"
+        );
     }
 
     /// `run_post_action_inner` returns an accurate per-step OUTCOME report — the
