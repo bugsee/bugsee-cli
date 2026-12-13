@@ -495,7 +495,7 @@ async fn fetch_baseline(
         Lookup::Response { build: Some(b) } => Baseline::from_build(&b),
         Lookup::Response { build: None } => None,
         Lookup::Unavailable(e) => {
-            tracing::info!(error = %e, "Bugsee: size-check baseline lookup failed; skipping check");
+            tracing::debug!(error = %e, "Bugsee: size-check baseline lookup failed; skipping check");
             // Spec (upload-flows.md, Size check): an unreachable server, a non-2xx answer or an
             // unparseable body is a skip WITH a notice, so it is not mistaken for a first build.
             // stderr, like the verdict lines: visible in Xcode's Run-Script log. Exit unchanged.

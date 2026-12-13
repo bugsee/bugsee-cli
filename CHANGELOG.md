@@ -14,7 +14,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   code is unchanged.
 - **`upload build --json` prints its object on a failure after registration too (#135).** When the build
   registered but a later step failed (the artefact PUT), stdout now carries the JSON object with
-  `build_registered: true`, the `build_id` and an `error` field; the exit code stays non-zero. An error
+  `build_registered: true`, the `build_id` and an `error` field; the exit code stays non-zero. `build_id` is
+  now `null` (not `""`) in both objects when the server returned no id. An error
   before registration still prints nothing.
 - **`xcode post-action` size check: send `exclude_uuid` on the baseline request (#123).** The uuid of the
   build about to be registered is now passed as `exclude_uuid` (only when non-blank; the server answers a
@@ -47,10 +48,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Security
 - **Failed storage uploads no longer echo the storage response body (security).** A failed PUT to object
   storage (artefact, chunk, symbol, build-info and sidecar PUTs) used to put up to 512 bytes of the raw
-  response into the error text (stderr, `--json` `error`, `sidecar_failures[].reason`). An S3
+  response into the error text (stderr, `sidecar_failures[].reason`; the `--json` `error` added by #135
+  would have carried it too). An S3
   `SignatureDoesNotMatch` body echoes the presigned query (`X-Amz-Credential`, `X-Amz-Security-Token`,
   `X-Amz-Signature`) and the signing inputs. The error now carries only the HTTP status, the parsed
-  S3 `<Code>` and a `<Message>` that holds no request data (else just the code).
+  S3 `<Code>` and a `<Message>` that holds no request data (else just the code; a body with no valid
+  code gives a fixed "storage rejected the upload" text).
 - **`ios-deps` no longer sends credentials embedded in a Swift package URL ([#113]).** The
   `url` of an SPM dependency (`Package.resolved` `location` / `repositoryURL`) was copied
   verbatim into `dependencies.json`, so a private-package pin such as
