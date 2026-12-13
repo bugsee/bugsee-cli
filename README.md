@@ -401,7 +401,7 @@ bugsee-cli build size-check --package-id <id> --format <fmt> --artifact-size <by
 The in-build size check, for **any** artefact format, so build tools other than Xcode (the JavaScript
 bundler plugins first) get the CLI's HTTP stack — `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`, and retry
 of 408/429/5xx and transport errors — instead of a plain `fetch`. `build baseline` prints the previous
-build's baseline (`{"build": {...} | null}`); `build size-check` also compares it with `--artifact-size`
+build's baseline (`{"build": {...} | null}`; an outage prints `{"build": null, "unavailable": "<reason>"}`); `build size-check` also compares it with `--artifact-size`
 using the same evaluator as `xcode post-action` (inclusive thresholds; shrunk or flat always passes) and
 prints a verdict. Thresholds are the `BUGSEE_SIZE_CHECK_WARNING_PCT` / `_FAIL_PCT` / `_WARNING_BYTES` /
 `_FAIL_BYTES` variables or the matching flags (a flag wins; zero or negative disables a gate).
@@ -422,9 +422,10 @@ With `--json`, stdout carries one document (the human line always goes to stderr
 | Exit | Meaning |
 |------|---------|
 | 0    | `pass`, `warn` or `skipped` — **an outage is `skipped`, never a failure** |
+| 2    | usage error (unknown flag) |
 | 40   | `fail` — a configured FAIL threshold was crossed |
 | 20   | invalid input (missing token / package id / format / artefact size, malformed threshold) |
-| 21 / 30 / 31 | only with `--fail-on-error`: token rejected / server error / network failure |
+| 21 / 30 / 31 | only with `--fail-on-error`: token rejected / server error / network failure (stdout stays empty) |
 
 ### `xcode post-action`
 
