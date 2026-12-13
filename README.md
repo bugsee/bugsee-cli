@@ -422,7 +422,7 @@ With `--json`, stdout carries one document (the human line always goes to stderr
 | Exit | Meaning |
 |------|---------|
 | 0    | `pass`, `warn` or `skipped` — **an outage is `skipped`, never a failure** |
-| 2    | usage error (unknown flag) |
+| 2    | usage error (unknown flag, non-numeric `--artifact-size`) |
 | 40   | `fail` — a configured FAIL threshold was crossed |
 | 20   | invalid input (missing token / package id / format / artefact size, malformed threshold *flag*; a malformed `BUGSEE_SIZE_CHECK_*` variable just disables its gate) |
 | 21 / 30 / 31 | only with `--fail-on-error`: token rejected / server error / network failure (stdout stays empty) |

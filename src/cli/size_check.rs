@@ -358,7 +358,9 @@ impl Baseline {
     pub fn from_build(build: &Value) -> Option<Baseline> {
         // `as_f64()` on a JSON number is always finite, so `<= 0.0` is exhaustive.
         let artifact_size = build.get("artifact_size").and_then(Value::as_f64)?;
-        if artifact_size <= 0.0 {
+        // Positive whole number that fits an i64 (the delta math is signed): a
+        // fractional or absurd server value is "no usable baseline", not a gate.
+        if artifact_size < 1.0 || artifact_size >= i64::MAX as f64 {
             return None;
         }
         let str_field = |k: &str| {
@@ -419,11 +421,16 @@ pub async fn lookup_baseline(
         .as_ref()
         .map(|p| p.get("result").filter(|r| r.is_object()).unwrap_or(p));
 
-    if !status.is_success() {
-        let kind = result
-            .and_then(|r| r.get("error"))
-            .and_then(|e| e.get("type"))
-            .and_then(Value::as_str);
+    // The real appserver reports errors as HTTP 200 with the error at the TOP
+    // LEVEL (`{ ok: false, error: { type } }`, no `result`), so look for it
+    // whatever the status, in both the top-level and the enveloped position.
+    let error_type = parsed
+        .as_ref()
+        .and_then(|p| p.get("error"))
+        .or_else(|| result.and_then(|r| r.get("error")))
+        .map(|e| e.get("type").and_then(Value::as_str).unwrap_or("unknown"));
+    if !status.is_success() || error_type.is_some() {
+        let kind = error_type;
         return Lookup::Unavailable(if kind == Some("ApplicationNotFoundError") {
             Error::AppTokenRejected
         } else {
@@ -494,14 +501,18 @@ pub async fn prepare(
         app_token,
         package_id,
         build_configuration,
-        // Two attempts, not the default four: a foreground archive must not
-        // wait minutes on an unreachable host for an advisory check.
-        RetryPolicy {
-            max_attempts: 2,
-            ..RetryPolicy::default()
-        },
+        post_action_policy(),
     )
     .await
+}
+
+/// Two attempts, not the default four: a foreground archive must not wait
+/// minutes on an unreachable host for an advisory check.
+fn post_action_policy() -> RetryPolicy {
+    RetryPolicy {
+        max_attempts: 2,
+        ..RetryPolicy::default()
+    }
 }
 
 async fn prepare_with(
@@ -842,6 +853,22 @@ mod tests {
         assert!(!line.starts_with("warning:") && !line.starts_with("error:"));
         // Negative delta renders without a leading '+'.
         assert!(line.contains("(-10%, -"), "line: {line}");
+    }
+
+    #[test]
+    fn post_action_retries_twice_not_the_default_four() {
+        assert_eq!(post_action_policy().max_attempts, 2);
+    }
+
+    #[test]
+    fn baseline_size_must_be_a_positive_whole_number_that_fits_i64() {
+        let size =
+            |v: serde_json::Value| Baseline::from_build(&serde_json::json!({ "artifact_size": v }));
+        assert_eq!(size(serde_json::json!(1000)).unwrap().artifact_size, 1000);
+        assert!(size(serde_json::json!(0.5)).is_none());
+        assert!(size(serde_json::json!(0)).is_none());
+        assert!(size(serde_json::json!(1e19)).is_none());
+        assert!(size(serde_json::json!("12")).is_none());
     }
 
     // ── prepare() (skip conditions + baseline fetch) ────────────────
