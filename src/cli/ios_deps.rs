@@ -528,23 +528,24 @@ pub fn parse_package_resolved(path: &Path) -> Vec<DepEntry> {
 /// specs PR #94); credentials outrank precision, so anything ambiguous is
 /// OMITTED (`None`, the entry keeps no `url`), never guessed:
 ///
-/// 1. On the ORIGINAL string: with a `scheme://`, an `@` anywhere after the
-///    first `/` that follows `://` (path, query or fragment), or after a
-///    `#`/`?` that comes before that `/`, is ambiguous -> `None`. Otherwise
-///    the fragment (from the first `#`), then the query (from the first
-///    `?`), are cut.
-/// 2. No `://`, form `[user@]host:path`, no backslash, and the part before
-///    the first `:` is not a single ASCII letter (a Windows drive): scp-style
-///    -> `ssh://host/path` (leading `/` of the path removed, no `user@`).
-///    The same `@`-after-`/` / `@`-after-`#`/`?` ambiguity test applies.
-/// 3. With a `scheme://` that passed step 1: the authority is the text up
-///    to the first `/`, `?`, `#` or the end; everything up to the last `@`
-///    in it (the whole userinfo) is dropped.
-/// 4. No scheme and not scp-style (`/abs`, `./rel`, `C:/work/pkg`, anything
-///    with a backslash, `lib@v2/Foo`): a local path, kept as is apart from
-///    query/fragment, so paths differing only before an `@` stay distinct.
+/// 1. On the ORIGINAL string, the *first slash* is the first `/` after
+///    `://` (URL) or the first `/` of the text (authority form). An `@`
+///    anywhere after it (path, query, fragment), or after a `#`/`?` that
+///    comes before it, is ambiguous -> `None`.
+/// 2. Otherwise cut the fragment, then the query.
+/// 3. The authority is the text before the first slash (or the whole text);
+///    everything up to the last `@` in it (the whole userinfo) is dropped.
+///    Scheme (if any), host, port and path are kept.
 ///
-/// Also `None`: an empty result, a non-RFC-3986 scheme, a leading `//`.
+/// scp-style `[user@]host:path` (not a single-letter drive, no backslash):
+/// fragment and query cut, result `ssh://host/path` (leading `/` of the
+/// path removed, no `user@`).
+///
+/// Fail-closed additions: a non-RFC-3986 scheme before `://`, a leading
+/// `//`, and an scp-style `user:password@host:...` yield `None`; the
+/// `@`-ambiguity test also runs on scp values; a value containing a
+/// backslash (Windows path) is returned as is apart from query/fragment.
+/// Also `None`: an empty result or an empty host.
 pub(crate) fn sanitize_dep_url(raw: &str) -> Option<String> {
     let raw = raw.trim();
     if raw.starts_with("//") {
@@ -561,26 +562,20 @@ pub(crate) fn sanitize_dep_url(raw: &str) -> Option<String> {
             return None;
         }
     }
-    let start = scheme_split.map_or(0, |(sc, _)| sc.len() + 3);
-    if scheme_split.is_none() && password_before_at(raw) {
-        return None;
+    let cut_at = |s: &str| s.find(['#', '?']).unwrap_or(s.len());
+    if scheme_split.is_none() && raw.contains('\\') {
+        let s = &raw[..cut_at(raw)];
+        return (!s.is_empty()).then(|| s.to_string());
     }
     let scp = scheme_split.is_none() && is_scp_style(raw);
-    if (scheme_split.is_some() || scp) && ambiguous_at(raw, start) {
+    if scp && password_before_at(raw) {
         return None;
     }
-    let cut = raw.find(['#', '?']).unwrap_or(raw.len());
-    let s = &raw[..cut];
-    if let Some((sc, _)) = scheme_split {
-        let rest = &s[start.min(s.len())..];
-        let end = rest.find('/').unwrap_or(rest.len());
-        let (authority, path) = rest.split_at(end);
-        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-        if host.is_empty() && !sc.eq_ignore_ascii_case("file") {
-            return None;
-        }
-        return Some(format!("{sc}://{host}{path}"));
+    let start = scheme_split.map_or(0, |(sc, _)| sc.len() + 3);
+    if ambiguous_at(raw, start) {
+        return None;
     }
+    let s = &raw[..cut_at(raw)];
     if scp {
         let head_end = s.find('/').unwrap_or(s.len());
         let host_part = s[..head_end]
@@ -588,11 +583,37 @@ pub(crate) fn sanitize_dep_url(raw: &str) -> Option<String> {
             .map_or(&s[..head_end], |(_, h)| h);
         return Some(scp_to_ssh(&format!("{host_part}{}", &s[head_end..])));
     }
-    (!s.is_empty()).then(|| s.to_string())
+    let scheme = scheme_split.map(|(sc, _)| sc);
+    let rest = &s[start.min(s.len())..];
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    match scheme {
+        Some(sc) if host.is_empty() && !sc.eq_ignore_ascii_case("file") => None,
+        Some(sc) => Some(format!("{sc}://{host}{path}")),
+        None => {
+            let out = format!("{host}{path}");
+            (!out.is_empty()).then_some(out)
+        }
+    }
 }
 
-/// Scheme-less `user:password@...` (a `:` before the last `@` of the head):
-/// not a valid scp address and not safely a path -> ambiguous.
+/// A Cartfile `git`/`binary` origin that is a local path (`/abs`, `./rel`,
+/// `../rel`, `~/x`, `C:\\x`, `C:/x`): kept verbatim as the name so two
+/// paths differing only before an `@` keep distinct ids.
+fn is_local_path(name: &str) -> bool {
+    let b = name.as_bytes();
+    name.starts_with(['/', '~'])
+        || name.starts_with("./")
+        || name.starts_with("../")
+        || name.contains('\\')
+        || (b.len() >= 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && b.get(2).is_none_or(|c| matches!(c, b'/' | b'\\')))
+}
+
+/// Scheme-less scp-style `user:password@host:path` (a `:` before the last
+/// `@` of the head): not a valid address -> ambiguous.
 fn password_before_at(raw: &str) -> bool {
     let head = &raw[..raw.find('/').unwrap_or(raw.len())];
     head.rsplit_once('@')
@@ -613,15 +634,10 @@ fn ambiguous_at(raw: &str, start: usize) -> bool {
         .is_some_and(|q| first_slash.is_none_or(|f| q < f) && raw[q..].contains('@'))
 }
 
-/// Spec step 2: `[user@]host:path`, no backslash, and the text before the
-/// first `:` (after any `user@`) is not a single ASCII letter, nor a
-/// scheme-less `file:` URI.
+/// `[user@]host:path` whose host (after any `user@`) is not a single ASCII
+/// letter (a Windows drive), not empty and not a scheme-less `file:` URI.
 fn is_scp_style(raw: &str) -> bool {
-    if raw.contains('\\') {
-        return false;
-    }
-    let head_end = raw.find('/').unwrap_or(raw.len());
-    let head = &raw[..head_end];
+    let head = &raw[..raw.find('/').unwrap_or(raw.len())];
     let head = head.rsplit_once('@').map_or(head, |(_, h)| h);
     let Some((host, _)) = head.split_once(':') else {
         return false;
@@ -686,7 +702,7 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
             .to_string();
         // `git "<url>"` / `binary "<url>"` put the URL in the name slot;
         // it must not carry credentials or a query into `name`/`id`.
-        if name.contains(['@', '?', '#', ':']) {
+        if !is_local_path(&name) && name.contains(['@', '?', '#', ':']) {
             // An unsanitisable (ambiguous/empty) value is dropped whole:
             // any truncation could still carry part of a secret.
             match sanitize_dep_url(&name) {
@@ -1092,7 +1108,8 @@ mod tests {
         sanitize_dep_url(s)
     }
 
-    /// Conformance vectors from `sdk/build-info/dependencies.md` (specs #94), verbatim.
+    /// The 18 conformance vectors of `sdk/build-info/dependencies.md`
+    /// (specs PR #94, commit e60dd17), verbatim. `None` = omitted (ambiguous).
     #[test]
     fn sanitize_spec_conformance_vectors() {
         let v: &[(&str, Option<&str>)] = &[
@@ -1104,14 +1121,12 @@ mod tests {
                 "https://user:pw@host:8443/p/r.git?x=1#f",
                 Some("https://host:8443/p/r.git"),
             ),
+            ("https://host/p?x=1", Some("https://host/p")),
             ("https://host/org/pkg@1.0.git", None),
             ("https://u:p/ss@host/x", None),
             ("https://user:pa#ss@github.com/org/repo.git", None),
-            ("/work/deps/pkg", Some("/work/deps/pkg")),
-            ("https://host/p?email=a@b", None),
             ("https://user:pa/ss#x@github.com/org/repo.git", None),
-            ("C:/work/pkg", Some("C:/work/pkg")),
-            ("https://host/p?x=1", Some("https://host/p")),
+            ("https://host/p?email=a@b", None),
             (
                 "ssh://git@host/org/repo.git",
                 Some("ssh://host/org/repo.git"),
@@ -1121,7 +1136,15 @@ mod tests {
                 Some("ssh://github.com/org/repo.git"),
             ),
             ("host:/abs/repo.git", Some("ssh://host/abs/repo.git")),
+            ("tok3n@host/org/repo", Some("host/org/repo")),
+            ("host/org/pkg@1.0", None),
+            ("tok#3n@host/org/repo", None),
+            ("/work/deps/pkg", Some("/work/deps/pkg")),
+            ("./pkg?x=1#y", Some("./pkg")),
+            ("~/pkg#f", Some("~/pkg")),
+            ("C:/work/pkg", Some("C:/work/pkg")),
         ];
+        assert_eq!(v.len(), 18);
         for (input, want) in v {
             assert_eq!(san(input).as_deref(), *want, "{input}");
         }
@@ -1285,18 +1308,22 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_local_paths_with_at_stay_distinct() {
+    fn local_paths_with_at_keep_distinct_cartfile_names() {
+        // The sanitiser omits a path `@` (ambiguous); a Cartfile local origin
+        // bypasses it, so two such paths keep distinct names/ids.
+        assert_eq!(san("/Users/me/lib@v2/Foo"), None);
         for p in [
             "/Users/me/lib@v2/Foo",
-            "/Users/me/other@v2/Foo",
             "./a@b/c",
-            "lib@v2/Foo",
+            "~/a@b",
             "C:/a@b/c",
-            "tok3n@host/org/repo",
+            "C:\\a@b\\c",
         ] {
-            assert_eq!(san(p), Some(p.to_string()), "{p}");
+            assert!(is_local_path(p), "{p}");
         }
-        assert_ne!(san("/Users/me/lib@v2/Foo"), san("/Users/me/other@v2/Foo"));
+        for p in ["u:SECRET@host/x", "https://h/x", "host:org/r", "tok@host/x"] {
+            assert!(!is_local_path(p), "{p}");
+        }
     }
 
     #[test]
