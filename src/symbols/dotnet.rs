@@ -407,9 +407,9 @@ impl<'a> Metadata<'a> {
             blob_wide: heap_sizes & 4 != 0,
         };
         let mut at = 24usize;
-        for t in 0..64 {
+        for (t, rows) in layout.rows.iter_mut().enumerate() {
             if valid >> t & 1 == 1 {
-                layout.rows[t] = u32_at(tables, at).ok_or_else(truncated)?;
+                *rows = u32_at(tables, at).ok_or_else(truncated)?;
                 at += 4;
             }
         }

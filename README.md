@@ -35,7 +35,7 @@ per-build-system bundles — see [Distribution](#distribution).
 cargo build --release
 ```
 
-Binary lands at `target/release/bugsee-cli`. Pinned to stable Rust via `rust-toolchain.toml`.
+Binary lands at `target/release/bugsee-cli`. Pinned to an exact stable Rust release via `rust-toolchain.toml`.
 
 ## Subcommands
 

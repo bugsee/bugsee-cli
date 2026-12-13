@@ -4,7 +4,7 @@ version = "0.9.0"
 edition = "2021"
 # Real floor, not an aspiration: the locked tree requires 1.89 (`uuid`,
 # plus `gimli`, `globset`, `plist`, `time` at 1.88). Verify a bump with `cargo +<ver> check
-# --all-targets` — CI builds `stable`, so it will NOT catch MSRV drift.
+# --all-targets` — CI builds the pinned toolchain (rust-toolchain.toml), so it will NOT catch MSRV drift.
 rust-version = "1.89"
 authors = ["Bugsee"]
 description = "Bugsee CLI — cross-platform symbol collection, conversion, and upload."
