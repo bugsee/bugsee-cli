@@ -6,6 +6,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+- **`ios-deps` no longer sends credentials embedded in a Swift package URL ([#113]).** The
+  `url` of an SPM dependency (`Package.resolved` `location` / `repositoryURL`) was copied
+  verbatim into `dependencies.json`, so a private-package pin such as
+  `https://<token>@host/org/repo.git` reached the backend. It is now redacted with the build-info
+  contract's URL-redaction algorithm (`sdk/build-info/dependencies.md`, the same rule in every
+  producer): userinfo, query and fragment are dropped and scheme, host, port and path are kept
+  (so OSV `SwiftURL` lookups are unaffected); an scp-style `git@host:org/repo` becomes
+  `ssh://host/org/repo`; local paths and package specifiers (`github:acme/lib`) only lose query
+  and fragment. Anything ambiguous (an `@` after the first slash, such as `/org/pkg@1.0.git`; a
+  `?`/`#`/`\` inside a URL credential; an encoded `@`, `%40`; a control character) is omitted, never
+  guessed: the entry stays, without `url`, and a warning names the package. A Cartfile
+  `git "<url>"` / `binary "<url>"` line, whose URL becomes the dependency `name`/`id`, goes through
+  the same redaction (every origin, including an encoded `user%3Apass%40host/repo`); an
+  unredactable value drops that entry, and a name that is redacted (userinfo or query cut, scp rewritten to `ssh://host/org/repo`) gets a
+  new dependency id once.
+
 ## [0.9.0] - 2026-11-04
 
 ### Added
@@ -51,6 +68,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 [#100]: https://github.com/bugsee/bugsee-cli/pull/100
 [#102]: https://github.com/bugsee/bugsee-cli/pull/102
 [#103]: https://github.com/bugsee/bugsee-cli/pull/103
+[#113]: https://github.com/bugsee/bugsee-cli/issues/113
 
 ## [0.8.2] - 2026-10-30
 

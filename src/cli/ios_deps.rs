@@ -495,11 +495,17 @@ pub fn parse_package_resolved(path: &Path) -> Vec<DepEntry> {
         // field, so a missing URL silently excludes the package
         // from the vuln scan. Dedup pref prioritises url-bearing
         // entries over url-less ones (see merge_dep_entries).
-        let url = pin
+        let raw_url = pin
             .pointer("/location")
             .and_then(|s| s.as_str())
-            .or_else(|| pin.pointer("/repositoryURL").and_then(|s| s.as_str()))
-            .map(|s| s.to_string());
+            .or_else(|| pin.pointer("/repositoryURL").and_then(|s| s.as_str()));
+        // Package.resolved can carry `https://<token>@host/...` for private
+        // packages; never ship credentials.
+        let url = raw_url.and_then(sanitize_dep_url);
+        if url.is_none() && raw_url.is_some_and(|u| !u.trim().is_empty()) {
+            // Name only: the raw value may hold a secret.
+            tracing::warn!(dependency = %name, "ios-deps: omitting url that could not be safely sanitised");
+        }
 
         out.push(DepEntry {
             id: make_dep_id("library", "", &name),
@@ -514,6 +520,207 @@ pub fn parse_package_resolved(path: &Path) -> Vec<DepEntry> {
         });
     }
     out
+}
+
+/// Redact a dependency source URL before it is put on the wire
+/// (`dependencies.json` is stored and shown by the backend): userinfo,
+/// query and fragment never survive, and anything ambiguous is OMITTED
+/// (`None`: the entry keeps no `url`), never guessed.
+///
+/// This is the build-info contract's "URL redaction" algorithm
+/// (`sdk/build-info/dependencies.md`, bugsee/specs `docs/build-info-contract`),
+/// ported verbatim so every producer agrees. It looks only at the ASCII
+/// characters `@ / \ # ? :`; non-ASCII text is ordinary.
+///
+/// - Step 0: trim ASCII whitespace; any remaining control character -> `None`.
+/// - Step 1: classify (first match): URL (`scheme://`), local path, scp-style
+///   `[user@]host:path`, package specifier (`github:acme/lib`,
+///   `npm:left-pad@1.0.0`, ...), else authority form (a URL without scheme).
+/// - Step 2: local paths / specifiers: cut fragment, then query. scp-style:
+///   `ssh://host/path`. URL / authority form: an `@` after the first slash
+///   (`/` or `\`) or after a `#`/`?` before it is ambiguous -> `None`;
+///   otherwise cut fragment+query and drop the userinfo (up to the last `@`
+///   of the authority); an empty or `:`-leading authority -> `None` (a
+///   `file`/`*+file` URL may have an empty authority).
+/// - Step 3: an empty result or any `%40` (also `%2540`, ...) -> `None`.
+pub(crate) fn sanitize_dep_url(raw: &str) -> Option<String> {
+    // Step 0.
+    let t = raw.trim_matches(['\t', '\n', '\u{c}', '\r', ' ']);
+    if t.chars().any(|c| c <= '\u{1f}' || c == '\u{7f}') {
+        return None;
+    }
+    let out = redact(t)?;
+    (!out.is_empty() && !has_encoded_at(&out)).then_some(out)
+}
+
+/// Cut the fragment (first `#`), then the query (first `?`).
+fn cut_fragment_query(s: &str) -> &str {
+    let s = s.split_once('#').map_or(s, |(h, _)| h);
+    s.split_once('?').map_or(s, |(h, _)| h)
+}
+
+fn is_slash(c: char) -> bool {
+    c == '/' || c == '\\'
+}
+
+/// `[A-Za-z][A-Za-z0-9+.-]*`
+fn is_scheme(s: &str) -> bool {
+    s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// `%(25)*40`, case-insensitive (digits only, so plain comparison works).
+fn has_encoded_at(s: &str) -> bool {
+    let b = s.as_bytes();
+    (0..b.len()).filter(|&i| b[i] == b'%').any(|i| {
+        let mut j = i + 1;
+        while b.get(j..j + 2) == Some(b"25") {
+            j += 2;
+        }
+        b.get(j..j + 2) == Some(b"40")
+    })
+}
+
+fn redact(t: &str) -> Option<String> {
+    // Step 1.1: URL.
+    if let Some((scheme, rest)) = t.split_once("://") {
+        if is_scheme(scheme) {
+            return redact_authority(Some(scheme), rest, t, scheme.len() + 3);
+        }
+    }
+    // Step 1.2: local path.
+    if is_local_path(t) {
+        return Some(cut_fragment_query(t).to_string());
+    }
+    // Step 1.3: scp-style.
+    if let Some((host, path)) = scp_parts(t) {
+        let path = cut_fragment_query(path);
+        let path = path.strip_prefix('/').unwrap_or(path);
+        return Some(format!("ssh://{host}/{path}"));
+    }
+    // Step 1.4: specifier.
+    if is_specifier(t) {
+        return Some(cut_fragment_query(t).to_string());
+    }
+    // Step 1.5: authority form.
+    redact_authority(None, t, t, 0)
+}
+
+fn is_local_path(t: &str) -> bool {
+    let b = t.as_bytes();
+    (t.starts_with('/') && !t[1..].starts_with(is_slash))
+        || t.starts_with("./")
+        || t.starts_with("../")
+        || t.starts_with(".\\")
+        || t.starts_with("..\\")
+        || t.starts_with("~/")
+        || t == "~"
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'/' | b'\\'))
+}
+
+/// `[user@]host:path` per the spec's scp class; `(host, original path)`.
+fn scp_parts(t: &str) -> Option<(&str, &str)> {
+    let bad = |c: char| matches!(c, ':' | '/' | '\\' | '@');
+    let (user, rest) = match t.split_once('@') {
+        Some((u, r)) => (Some(u), r),
+        None => (None, t),
+    };
+    if user.is_some_and(|u| u.is_empty() || u.contains(bad)) {
+        return None;
+    }
+    let (host, path) = rest.split_once(':')?;
+    if host.is_empty() || host.contains(bad) || host.starts_with('[') {
+        return None;
+    }
+    let digits = path.bytes().take_while(u8::is_ascii_digit).count();
+    let port_like = digits > 0 && path[digits..].chars().next().is_none_or(is_slash_fwd);
+    if path.is_empty()
+        || path.contains('@')
+        || path.starts_with("//")
+        || port_like
+        || !(user.is_some() || host.contains('.'))
+    {
+        return None;
+    }
+    Some((host, path))
+}
+
+/// The port rule says digits followed by `/` or the end (forward slash only).
+fn is_slash_fwd(c: char) -> bool {
+    c == '/'
+}
+
+const SPECIFIER_PREFIXES: &[&str] = &[
+    "github",
+    "gitlab",
+    "bitbucket",
+    "gist",
+    "file",
+    "link",
+    "portal",
+    "workspace",
+    "npm",
+    "patch",
+    "catalog",
+    "jsr",
+    "exec",
+];
+
+fn is_specifier(t: &str) -> bool {
+    let first_slash = t.find(is_slash);
+    let colon = t.find(':');
+    let colon_before_slash = colon.is_some_and(|c| first_slash.is_none_or(|s| c < s));
+    if !(colon_before_slash || first_slash.is_none()) {
+        return false;
+    }
+    if !t.contains('@') {
+        return true; // (b)
+    }
+    // (a), reached only when the text holds an `@`: a known prefix, a single `:`, no `%40`, and not a git host.
+    let Some((prefix, after)) = t.split_once(':') else {
+        return false;
+    };
+    if !SPECIFIER_PREFIXES.contains(&prefix) {
+        return false;
+    }
+    let after = cut_fragment_query(after);
+    // Git-host shorthands: no `@` anywhere in the WHOLE original text (not
+    // just after the `?`/`#` cut), so `github:SECRET?@host` is not one.
+    let git_host = matches!(prefix, "github" | "gitlab" | "bitbucket" | "gist");
+    !after.contains(':') && !after.to_ascii_lowercase().contains("%40") && !git_host
+}
+
+/// URL (`scheme` set, `rest` after `://`) and authority form (`rest == t`).
+fn redact_authority(scheme: Option<&str>, rest: &str, t: &str, start: usize) -> Option<String> {
+    let first_slash = rest.find(is_slash).map_or(t.len(), |i| i + start);
+    // Ambiguity test on the original string.
+    if t[first_slash..].contains('@') {
+        return None;
+    }
+    if let Some(q) = t[start..].find(['#', '?']).map(|i| i + start) {
+        if q < first_slash && t[q..].contains('@') {
+            return None;
+        }
+    }
+    let cut = cut_fragment_query(rest);
+    let end = cut.find(is_slash).unwrap_or(cut.len());
+    let (authority, path) = cut.split_at(end);
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let file = scheme.is_some_and(|s| {
+        let s = s.to_ascii_lowercase();
+        s == "file" || s.ends_with("+file")
+    });
+    if (authority.is_empty() && !file) || authority.starts_with(':') {
+        return None;
+    }
+    Some(match scheme {
+        Some(s) => format!("{s}://{authority}{path}"),
+        None => format!("{authority}{path}"),
+    })
 }
 
 // ─── Cartfile.resolved parser ───────────────────────────────────────
@@ -536,11 +743,27 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
         let Some(captures) = line_re.captures(line) else {
             continue;
         };
-        let name = captures
+        let mut name = captures
             .get(2)
             .map(|m| m.as_str())
             .unwrap_or("")
             .to_string();
+        // `git "<url>"` / `binary "<url>"` put the URL in the name slot, so
+        // EVERY origin is redacted (no pre-filter: an encoded credential such
+        // as `user%3Apass%40host/repo` has none of `@ ? # :`). An unredactable
+        // (ambiguous/empty) value drops the entry whole: any truncation could
+        // still carry part of a secret. `github "owner/repo"` passes through
+        // unchanged.
+        match sanitize_dep_url(&name) {
+            Some(clean) => name = clean,
+            None => {
+                // Not the raw line: it may hold a secret.
+                tracing::warn!(
+                    "ios-deps: dropping a Cartfile entry whose url could not be safely sanitised"
+                );
+                continue;
+            }
+        }
         let version = captures.get(3).map(|m| m.as_str().to_string());
         out.push(DepEntry {
             id: make_dep_id("library", "", &name),
@@ -928,6 +1151,329 @@ pub fn dispatch(cmd: IosDepsCommand) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    // ─── sanitize_dep_url ───────────────────────────────────────────
+
+    fn san(s: &str) -> Option<String> {
+        sanitize_dep_url(s)
+    }
+
+    /// The conformance vectors of `sdk/build-info/dependencies.md` "URL redaction"
+    /// (bugsee/specs docs/build-info-contract @ 2468d02, plus the git-host whole-text clarification), verbatim.
+    /// `None` = the `url` is omitted.
+    #[test]
+    fn sanitize_spec_conformance_vectors() {
+        let nl = "https://u:p@host/x\n@y";
+        let v: &[(&str, Option<&str>)] = &[
+            (
+                "https://tok@github.com/org/repo.git",
+                Some("https://github.com/org/repo.git"),
+            ),
+            (
+                "https://user:pw@host:8443/p/r.git?x=1#f",
+                Some("https://host:8443/p/r.git"),
+            ),
+            ("https://host/p?x=1", Some("https://host/p")),
+            (
+                "ssh://git@host/org/repo.git",
+                Some("ssh://host/org/repo.git"),
+            ),
+            ("https://host/org/pkg@1.0.git", None),
+            ("https://u:p/ss@host/x", None),
+            ("https://user:pa#ss@github.com/org/repo.git", None),
+            ("https://user:pa/ss#x@github.com/org/repo.git", None),
+            ("https://host/p?email=a@b", None),
+            ("ssh://user:pa#ss@host", None),
+            ("https://host#a@b", None),
+            ("https://tok?x@host", None),
+            ("https://u:p@host\\x@1.0", None),
+            (
+                "https://registry.npmjs.org/@babel/core/-/core-7.0.0.tgz",
+                None,
+            ),
+            ("https://user%40corp:pw@host/x", Some("https://host/x")),
+            ("https://proxy/https%3A%2F%2Fu%3Ap%40h%2Fx.tgz", None),
+            (
+                "git@github.com:org/repo.git",
+                Some("ssh://github.com/org/repo.git"),
+            ),
+            ("tok#3n@host.com:org/repo", Some("ssh://host.com/org/repo")),
+            (
+                "git@host.com:org/repo?token=x",
+                Some("ssh://host.com/org/repo"),
+            ),
+            (
+                "example.com:/abs/repo.git",
+                Some("ssh://example.com/abs/repo.git"),
+            ),
+            ("u.x:pw@h/x", Some("h/x")),
+            (
+                "lib@https://github.com/org/repo.git#commit=abc",
+                Some("https://github.com/org/repo.git"),
+            ),
+            ("git@host://x", Some("host://x")),
+            ("git@[::1]:org/repo", Some("[::1]:org/repo")),
+            ("u@:path", None),
+            ("@h.com:org/repo", Some("h.com:org/repo")),
+            ("file:///Users/me/repo", Some("file:///Users/me/repo")),
+            (
+                "git+file:///Users/me/repo.git",
+                Some("git+file:///Users/me/repo.git"),
+            ),
+            ("file://u:p@host/x", Some("file://host/x")),
+            (
+                "patch:https%3A%2F%2Fuser%3Apass%40host%2Fx.tgz#./p.patch",
+                None,
+            ),
+            ("file:https%3A%2F%2Fu%3Ap%40host%2Fx.tgz", None),
+            ("github:u:p%40host/x", None),
+            ("https%3A%2F%2Fuser%3Apass%40host%2Fx.tgz", None),
+            ("https://proxy/https%253A%252F%252Fu%253Ap%2540h", None),
+            ("tok3n@host/org/repo", Some("host/org/repo")),
+            ("user:pass@host/x", Some("host/x")),
+            ("u:p@github.com/org/repo", Some("github.com/org/repo")),
+            ("c:p@host/x", Some("host/x")),
+            ("~tok@host/x", Some("host/x")),
+            ("u:p@host\\x", Some("host\\x")),
+            ("u:p@host/x?next=http://y", Some("host/x")),
+            ("tok3n@host:8080/x", Some("host:8080/x")),
+            ("host/org/pkg@1.0", None),
+            ("tok#3n@host/org/repo", None),
+            ("//u:p@host/x", None),
+            ("/\\u:p@host/x", None),
+            ("u:p@", None),
+            (" https://u:p@host/x ", Some("https://host/x")),
+            (nl, None),
+            ("github:user:token@host/x", Some("host/x")),
+            ("github:tok@org/repo", Some("org/repo")),
+            ("exec:u:p@host/x", Some("host/x")),
+            ("file:https://u:p@host/x.tgz", None),
+            (
+                "patch:pkg@https://user:pass@host/x.tgz#./p.patch::version=1",
+                None,
+            ),
+            (
+                "patch:pkg@https%3A%2F%2Fuser%3Apass%40host%2Fx.tgz#./p.patch",
+                None,
+            ),
+            ("/work/deps/pkg", Some("/work/deps/pkg")),
+            ("./pkg?x=1#y", Some("./pkg")),
+            ("~/pkg#f", Some("~/pkg")),
+            ("C:/work/pkg", Some("C:/work/pkg")),
+            ("github:acme/lib", Some("github:acme/lib")),
+            ("file:../pkg", Some("file:../pkg")),
+            ("npm:left-pad@1.0.0", Some("npm:left-pad@1.0.0")),
+            ("npm:@scope/pkg@1.0.0", Some("npm:@scope/pkg@1.0.0")),
+            ("jsr:@std/path@1.0.0", Some("jsr:@std/path@1.0.0")),
+            (
+                "patch:lodash@npm%3A4.17.21#./.yarn/patches/l.patch::version=4.17.21",
+                Some("patch:lodash@npm%3A4.17.21"),
+            ),
+            ("localhost:8080?t=1", Some("localhost:8080")),
+            // git-host shorthands: the no-`@` test runs on the WHOLE text
+            ("github:SECRET?@host:8080", None),
+            ("gist:abc#x@y", None),
+        ];
+        assert_eq!(v.len(), 68);
+        for (input, want) in v {
+            assert_eq!(san(input).as_deref(), *want, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn sanitize_step0_and_step3_edges() {
+        // Step 0: control characters (not just edge whitespace) omit the url.
+        for raw in [
+            "https://h/x\u{b}",
+            "https://h/\u{0}x",
+            "https://h/x\u{7f}",
+            "a\tb",
+        ] {
+            assert_eq!(san(raw), None, "{raw:?}");
+        }
+        assert_eq!(
+            san("\t\n https://h/x \r\u{c}").as_deref(),
+            Some("https://h/x")
+        );
+        // Non-ASCII is ordinary text.
+        assert_eq!(
+            san("https://u:p@h\u{f6}st/x").as_deref(),
+            Some("https://h\u{f6}st/x")
+        );
+        // Step 3: empty result, and encoded `@` at any nesting depth, any case.
+        assert_eq!(san(""), None);
+        assert_eq!(san("   "), None);
+        assert_eq!(san("?token=abc"), None);
+        for raw in [
+            "https://h/x%40y",
+            "https://h/x%2540y",
+            "https://h/x%25%2540",
+            "https://h/x%252540y",
+            "https://h/%25%25%25%25%25%25%25%25%25%25%25%25%2540",
+        ] {
+            assert_eq!(san(raw), None, "{raw}");
+        }
+        assert_eq!(
+            san("https://h/x%41y%25").as_deref(),
+            Some("https://h/x%41y%25")
+        );
+        // Step 2.4: empty or `:`-leading authority is omitted; file is exempt.
+        assert_eq!(san("https://:8080/x"), None);
+        assert_eq!(san("https://u@/x"), None);
+        assert_eq!(san("https://"), None);
+        assert_eq!(san("file://").as_deref(), Some("file://"));
+        // A later `://` (a query) does not make a URL; an invalid scheme neither.
+        assert_eq!(san("host/x?u=http://a").as_deref(), Some("host/x"));
+        assert_eq!(
+            san("1ht!tp://SECRET@host/x"),
+            None // not a scheme -> authority form, `@` after the first slash
+        );
+    }
+
+    #[test]
+    fn sanitize_scp_class_boundaries() {
+        // user@ present or a dotted host; port-like / `//` / `@` paths are not scp.
+        assert_eq!(san("host:org/repo").as_deref(), Some("host:org/repo"));
+        assert_eq!(
+            san("u@host:org/repo").as_deref(),
+            Some("ssh://host/org/repo")
+        );
+        assert_eq!(san("a.b:org/repo").as_deref(), Some("ssh://a.b/org/repo"));
+        assert_eq!(san("u@host:8080").as_deref(), Some("host:8080"));
+        assert_eq!(san("u@host:8080/x").as_deref(), Some("host:8080/x"));
+        // `?`/`#` cut applies to the path only.
+        assert_eq!(san("u@host:org/r#f").as_deref(), Some("ssh://host/org/r"));
+        assert_eq!(san("u@host:/abs?q=1").as_deref(), Some("ssh://host/abs"));
+        // password in the user part is not scp: authority form strips it.
+        assert_eq!(san("u:SECRET@host:org/r").as_deref(), Some("host:org/r"));
+    }
+
+    #[test]
+    fn sanitize_never_leaks() {
+        // Whatever the class, a secret never survives in the output.
+        for raw in [
+            "https://user:SECRET@h/x?k=SECRET#SECRET",
+            "SECRET@host:o/r",
+            "u:SECRET@host:org/r",
+            "https://u:SE/CRET@h/x",
+            "https://us/ER@h/x",
+            "https://user/name:SECRET@h/x",
+            "user:SE/CRET@host:o/r",
+            "ssh://git:SE/CRET@h/o/r",
+            "https://host/x?email=a@b.com&token=SECRET",
+            "https://host/x#a@b&token=SECRET",
+            "https://SE?CRET@h/x",
+            "https://user:12?SECRET@h/x",
+            "https://user:SE#CRET@h/x",
+            "https://u:SE/CR#ET@github.com/o/r.git",
+            "https://git:S/ECRET#@host/x",
+            "u:SE/CR?ET@host:o/r",
+            "u:SECRET\\ss@host:org/repo.git",
+            "tok-SECRET@host/x\\y",
+            "SECRET@host\\x",
+            "~user:SECRET@host/x",
+            "//u:SECRET@host/x",
+            "/\\u:SECRET@host/x",
+            "\u{fc}:SECRET@h\u{f6}st/x",
+            "u:SECRET@h.com:org/repo",
+        ] {
+            if let Some(out) = san(raw) {
+                assert!(
+                    !out.contains("SECRET") && !out.contains("CRET"),
+                    "{raw} -> {out}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn local_paths_are_cut_only_and_stay_distinct() {
+        for (raw, want) in [
+            ("/Users/me/lib@v2/Foo", "/Users/me/lib@v2/Foo"),
+            ("/Users/me/other@v2/Foo", "/Users/me/other@v2/Foo"),
+            ("./a@b/c?x=1#f", "./a@b/c"),
+            ("../a@b", "../a@b"),
+            (".\\a@b", ".\\a@b"),
+            ("..\\a@b", "..\\a@b"),
+            ("~/a@b", "~/a@b"),
+            ("~", "~"),
+            ("/", "/"),
+            ("C:/a@b/c", "C:/a@b/c"),
+            ("C:\\a@b\\c", "C:\\a@b\\c"),
+            ("/x/y?token=SECRET", "/x/y"),
+        ] {
+            assert_eq!(san(raw).as_deref(), Some(want), "{raw}");
+        }
+        assert_ne!(san("/Users/me/lib@v2/Foo"), san("/Users/me/other@v2/Foo"));
+    }
+
+    #[test]
+    fn cartfile_git_url_name_is_sanitised() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("Cartfile.resolved");
+        std::fs::write(
+            &p,
+            "git \"user%3ASECRET%40host/repo\" \"8.1\"\ngit \"host/repo%40archive\" \"8.2\"\ngit \"/Users/me/lib@v2/Foo?token=SECRET\" \"8.0\"\ngit \"/Users/me/other@v2/Foo\" \"8.0\"\ngit \"https://host/org/pkg@1.0.git\" \"9.0\"\ngit \"github.com:org/q.git\" \"7.0\"\ngit \"github.com:org/q.git?token=x\" \"7.0\"\ngit \"https://h/x#a@b\" \"4.0\"\ngit \"https://user:SECRET@\" \"6.0\"\ngit \"https://user:SE#CRET@h/x\" \"6.0\"\ngit \"https://user:12?SECRET@h/x\" \"6.0\"\ngit \"SE?CRET@host:o/r\" \"6.0\"\ngit \"host:org/r.git?private_token=SECRET\" \"5.0\"\ngit \"user:tok@host:org/scp.git\" \"3.0\"\ngit \"https://user:tok@host/org/repo.git?t=1\" \"1.0\"\nbinary \"https://tok@host/x.json\" \"2.0\"\n",
+        )
+        .unwrap();
+        let e = parse_cartfile_resolved(&p);
+        // ambiguous values are dropped whole; local paths with `@` stay distinct;
+        // scp / specifier / authority forms follow the spec classes
+        let names: Vec<_> = e.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "/Users/me/lib@v2/Foo",
+                "/Users/me/other@v2/Foo",
+                "ssh://github.com/org/q.git",
+                "ssh://github.com/org/q.git",
+                "ssh://host/o/r",
+                "host:org/r.git",
+                "host:org/scp.git",
+                "https://host/org/repo.git",
+                "https://host/x.json"
+            ]
+        );
+        assert!(e
+            .iter()
+            .all(|d| !d.id.contains("tok") && !d.id.contains("SECRET")));
+    }
+
+    #[test]
+    fn package_resolved_url_is_sanitised() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("Package.resolved");
+        std::fs::write(
+            &p,
+            r#"{"version":2,"pins":[
+              {"identity":"a","location":"https://user:tok@github.com/o/a.git?t=1#f","state":{"version":"1.0.0"}},
+              {"identity":"b","location":"git@github.com:o/b.git","state":{"version":"1.0.0"}}]}"#,
+        )
+        .unwrap();
+        let entries = parse_package_resolved(&p);
+        let by: std::collections::HashMap<_, _> =
+            entries.iter().map(|e| (e.name.as_str(), e)).collect();
+        assert_eq!(by["a"].url.as_deref(), Some("https://github.com/o/a.git"));
+        assert_eq!(by["b"].url.as_deref(), Some("ssh://github.com/o/b.git"));
+    }
+
+    #[test]
+    fn package_resolved_v1_repository_url_is_sanitised() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("Package.resolved");
+        std::fs::write(
+            &p,
+            r#"{"version":1,"object":{"pins":[
+              {"package":"a","repositoryURL":"https://tok@github.com/o/a.git","state":{"version":"1.0.0"}}]}}"#,
+        )
+        .unwrap();
+        let entries = parse_package_resolved(&p);
+        assert_eq!(
+            entries[0].url.as_deref(),
+            Some("https://github.com/o/a.git")
+        );
+    }
+
     use super::*;
     use std::io::Write;
     use tempfile::TempDir;
