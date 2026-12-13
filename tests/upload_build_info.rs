@@ -287,7 +287,7 @@ async fn upload_build_json_reports_registered_build_with_a_failed_sidecar() {
     .unwrap();
     assert!(out.status.success(), "exit 0: {:?}", out);
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("build registered"),
+        String::from_utf8_lossy(&out.stderr).contains("build registered build_id="),
         "the stderr line older callers grep for stays"
     );
     let v: serde_json::Value =

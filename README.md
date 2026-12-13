@@ -346,10 +346,17 @@ bugsee-cli upload build --payload-json <path> \
     [--deps <deps.json>] [--timings <timings.json>] \
     [--chunked]                    # needs --artifact \
     [--zstd-level N | --no-zstd]   # 9..=22, default 11 \
-    [--dry-run [--out <zip>]]      # --out needs --artifact
+    [--dry-run [--out <zip>]]      # --out needs --artifact \
+    [--json]                       # machine-readable outcome on stdout
 ```
 
-On success stdout carries the registered build id, so the producer can correlate.
+On success stdout carries the registered build id, so the producer can correlate. With `--json` it
+carries one object instead:
+`{"build_registered": true, "build_id": "…", "sidecar_failures": [{"sidecar": "timings", "reason": "…"}], "dry_run": false}`
+(`sidecar` is `dependencies` or `timings`; `--dry-run` gives `build_registered: false`, `build_id: null`).
+A sidecar upload that fails after the build was registered still exits 0 and is listed in
+`sidecar_failures`: the build IS registered, so do not retry. On any error stdout is empty and the exit
+code is non-zero.
 
 `--payload-json` is the registration body, written by the producer (the Gradle plugin, the Xcode
 post-action, a bundler plugin) and passed through verbatim apart from the fields the CLI injects:
