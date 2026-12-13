@@ -454,11 +454,22 @@ pub async fn lookup_baseline(
         _ => Lookup::Unavailable(Error::UploadServer {
             status: status.as_u16(),
             message: format!(
-                "baseline response had no `build` field — body preview: {}",
+                "baseline response could not be parsed (no usable `build` field) — body preview: {}",
                 http::truncate_for_log(&text, 200)
             ),
         }),
     }
+}
+
+/// The one-line notice printed when the baseline could not be used.
+fn baseline_skip_notice(e: &Error) -> String {
+    // One line: a proxy's HTML error page in the body preview must not span several.
+    let detail: String = e
+        .to_string()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    format!("Bugsee size check skipped: baseline unavailable ({detail})")
 }
 
 /// Post-action wrapper: `Some` only for a usable baseline; every other outcome
@@ -484,7 +495,11 @@ async fn fetch_baseline(
         Lookup::Response { build: Some(b) } => Baseline::from_build(&b),
         Lookup::Response { build: None } => None,
         Lookup::Unavailable(e) => {
-            tracing::info!(error = %e, "Bugsee: size-check baseline lookup failed; skipping check");
+            tracing::debug!(error = %e, "Bugsee: size-check baseline lookup failed; skipping check");
+            // Spec (upload-flows.md, Size check): an unreachable server, a non-2xx answer or an
+            // unparseable body is a skip WITH a notice, so it is not mistaken for a first build.
+            // stderr, like the verdict lines: visible in Xcode's Run-Script log. Exit unchanged.
+            eprintln!("{}", baseline_skip_notice(&e));
             None
         }
     }
@@ -1065,6 +1080,51 @@ mod tests {
         let uri = server.uri();
         let p = prepare(&env, &uri, "TKN", Some("com.example.app"), "Release", "").await;
         assert!(p.is_none(), "a null baseline build must skip the check");
+    }
+
+    #[test]
+    fn skip_notice_is_a_single_line() {
+        let n = baseline_skip_notice(&Error::UploadServer {
+            status: 200,
+            message: "line1\nline2\r\n\ttab".into(),
+        });
+        assert!(!n.contains(['\n', '\r', '\t']), "{n:?}");
+        assert!(n.contains("line1 line2"), "{n:?}");
+    }
+
+    #[test]
+    fn skip_notice_names_the_problem() {
+        let n = baseline_skip_notice(&Error::UploadServer {
+            status: 200,
+            message: "baseline response could not be parsed".into(),
+        });
+        assert!(
+            n.starts_with("Bugsee size check skipped: baseline unavailable ("),
+            "{n}"
+        );
+        assert!(n.contains("baseline response could not be parsed"), "{n}");
+    }
+
+    #[tokio::test]
+    async fn unparseable_baseline_body_is_unavailable_and_says_so() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/apps/TKN/builds/baseline"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>proxy</html>"))
+            .mount(&server)
+            .await;
+        let q = BaselineQuery {
+            package_id: "p",
+            format: "js",
+            build_configuration: "",
+            exclude_uuid: None,
+        };
+        match lookup_baseline(&server.uri(), "TKN", &q, RetryPolicy::none()).await {
+            Lookup::Unavailable(e) => {
+                assert!(e.to_string().contains("could not be parsed"), "{e}")
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]

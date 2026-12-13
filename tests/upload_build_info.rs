@@ -303,3 +303,180 @@ async fn upload_build_json_reports_registered_build_with_a_failed_sidecar() {
         .is_empty());
     assert_eq!(v["dry_run"], false);
 }
+
+fn upload_build_json(uri: String, payload: String, artifact: String) -> std::process::Output {
+    cli()
+        .args([
+            "--app-token",
+            "TKN",
+            "--endpoint",
+            &uri,
+            "upload",
+            "build",
+            "--payload-json",
+            &payload,
+            "--artifact",
+            &artifact,
+            "--json",
+        ])
+        .output()
+        .unwrap()
+}
+
+/// `upload build --json`: the artefact PUT fails AFTER the registration succeeded. stdout still
+/// carries the JSON object (`build_registered: true`, the id, an `error`) and the exit stays non-zero,
+/// so the caller can tell this from a build that never registered.
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_build_json_prints_the_object_when_the_artefact_put_fails_after_registration() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "result": { "build_id": "b-put", "endpoint": format!("{}/art", server.uri()) }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(wm_path("/art"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = write(tmp.path(), "p.json", r#"{"uuid":"abc"}"#);
+    let artifact = write(tmp.path(), "app.apk", "bytes");
+    let uri = server.uri();
+    let out = tokio::task::spawn_blocking(move || upload_build_json(uri, payload, artifact))
+        .await
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(30),
+        "the artefact is the primary payload: {out:?}"
+    );
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout is one JSON object");
+    assert_eq!(v["build_registered"], true);
+    assert_eq!(v["build_id"], "b-put");
+    assert_eq!(v["dry_run"], false);
+    assert_eq!(v["sidecar_failures"], serde_json::json!([]));
+    let err = v["error"].as_str().expect("an error field");
+    assert!(err.contains("403"), "{err}");
+}
+
+/// A registration that never succeeded prints nothing on stdout, even with `--json`.
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_build_json_prints_nothing_when_registration_fails() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = write(tmp.path(), "p.json", r#"{"uuid":"abc"}"#);
+    let artifact = write(tmp.path(), "app.apk", "bytes");
+    let uri = server.uri();
+    let out = tokio::task::spawn_blocking(move || upload_build_json(uri, payload, artifact))
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(30), "{out:?}");
+    assert!(
+        out.stdout.is_empty(),
+        "{:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+/// A realistic S3 `SignatureDoesNotMatch` body echoes the presigned query and signing inputs. None of
+/// it may reach stdout (the `--json` error) or stderr.
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_build_json_never_echoes_credentials_from_a_storage_error_body() {
+    let body = "<?xml version=\"1.0\"?><Error><Code>SignatureDoesNotMatch</Code>\
+<Message>The request signature we calculated does not match the signature you provided.</Message>\
+<AWSAccessKeyId>ASIAEXAMPLEKEYID123</AWSAccessKeyId>\
+<StringToSign>AWS4-HMAC-SHA256 abc123stringtosign</StringToSign>\
+<SignatureProvided>deadbeefsignature</SignatureProvided>\
+<CanonicalRequest>PUT /k X-Amz-Credential=ASIAEXAMPLEKEYID123&amp;X-Amz-Security-Token=SECRETTOKENVALUE\
+&amp;X-Amz-Signature=deadbeefsignature</CanonicalRequest></Error>";
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "result": { "build_id": "b-sig", "endpoint": format!("{}/art", server.uri()) }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(wm_path("/art"))
+        .respond_with(ResponseTemplate::new(403).set_body_string(body))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = write(tmp.path(), "p.json", r#"{"uuid":"abc"}"#);
+    let artifact = write(tmp.path(), "app.apk", "bytes");
+    let uri = server.uri();
+    let out = tokio::task::spawn_blocking(move || {
+        cli()
+            .env("RUST_LOG", "bugsee_cli=debug")
+            .args([
+                "--app-token",
+                "TKN",
+                "--endpoint",
+                &uri,
+                "upload",
+                "build",
+                "--payload-json",
+                &payload,
+                "--artifact",
+                &artifact,
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.status.code(), Some(30), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let err = v["error"].as_str().unwrap();
+    assert!(
+        err.contains("403") && err.contains("SignatureDoesNotMatch"),
+        "{err}"
+    );
+    for leak in [
+        "ASIAEXAMPLE",
+        "SECRETTOKEN",
+        "deadbeef",
+        "X-Amz",
+        "abc123stringtosign",
+    ] {
+        assert!(!stdout.contains(leak), "{leak} leaked to stdout: {stdout}");
+        assert!(!stderr.contains(leak), "{leak} leaked to stderr: {stderr}");
+    }
+}
+
+/// Registration succeeds but signs no artefact `endpoint`: still a post-registration failure, so the
+/// `--json` object (with the build id) is printed and the exit is non-zero.
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_build_json_prints_the_object_when_registration_signs_no_artefact_endpoint() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true, "result": { "build_id": "b-noep" }
+        })))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = write(tmp.path(), "p.json", r#"{"uuid":"abc"}"#);
+    let artifact = write(tmp.path(), "app.apk", "bytes");
+    let uri = server.uri();
+    let out = tokio::task::spawn_blocking(move || upload_build_json(uri, payload, artifact))
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(30), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON object");
+    assert_eq!(v["build_registered"], true);
+    assert_eq!(v["build_id"], "b-noep");
+    assert!(v["error"].as_str().unwrap().contains("no artefact"), "{v}");
+}

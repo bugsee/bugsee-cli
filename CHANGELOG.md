@@ -7,6 +7,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+- **`xcode post-action` size check: an unusable baseline is a skip with a notice (#133).** When the baseline
+  lookup cannot be used (an unparseable or `build`-less response body, a non-2xx answer, an unreachable
+  server), a `Bugsee size check skipped: baseline unavailable (...)` line now goes to stderr instead of
+  only a low-level log line, so a broken or proxied response no longer looks like a first build. The exit
+  code is unchanged.
+- **`upload build --json` prints its object on a failure after registration too (#135).** When the build
+  registered but the artefact PUT then failed (the default single-PUT path; with `--chunked` an unusable 2xx
+  registration body still leaves stdout empty), stdout now carries the JSON object with
+  `build_registered: true`, the `build_id` and an `error` field; the exit code stays non-zero. `build_id` is
+  now `null` (not `""`) in both objects when the server returned no id. An error
+  before registration still prints nothing.
 - **`xcode post-action` size check: send `exclude_uuid` on the baseline request (#123).** The uuid of the
   build about to be registered is now passed as `exclude_uuid` (only when non-blank; the server answers a
   blank value with 400), so a CI re-run of a build that failed its size check no longer picks up its own
@@ -21,9 +32,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and is listed in `sidecar_failures`, so callers such as the JavaScript bundler plugins can tell
   "registered, sidecar failed" from a failed registration without parsing stderr, and know not to retry
   (a second registration POST can double-register). Without `--json` stdout is unchanged (the bare build
-  id) and the `build registered` log line stays. `sidecar` is `"dependencies"` or `"timings"`. The object
-  is printed only when the command exits 0; on any error (including one after the registration POST
-  succeeded, e.g. an artefact PUT failure) stdout is empty and the exit code is non-zero.
+  id) and the `build registered` log line stays. `sidecar` is `"dependencies"` or `"timings"`. Since
+  #135 the object is also printed when a step after a successful registration fails (see Fixed); an error
+  before registration prints nothing and exits non-zero.
 - **`build baseline` and `build size-check`: the size check for every artefact format (#121).** The check
   was reachable only through `xcode post-action` (and hardcoded `format=ipa`), so the JavaScript bundler
   plugins queried the endpoint with a plain `fetch` and lost the CLI's `HTTP_PROXY`/`HTTPS_PROXY`
@@ -36,6 +47,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   must raise its minimum CLI version to the release containing it.**
 
 ### Security
+- **Failed storage uploads no longer echo the storage response body (security).** A failed PUT to object
+  storage (artefact, chunk, symbol, build-info and sidecar PUTs) used to put up to 512 bytes of the raw
+  response into the error text (stderr, `sidecar_failures[].reason`; the `--json` `error` added by #135
+  would have carried it too). An S3
+  `SignatureDoesNotMatch` body echoes the presigned query (`X-Amz-Credential`, `X-Amz-Security-Token`,
+  `X-Amz-Signature`) and the signing inputs. The error now carries only the HTTP status, the parsed
+  S3 `<Code>` and a `<Message>` that holds no request data (else just the code; a body with no valid
+  code gives a fixed "storage rejected the upload" text).
 - **`ios-deps` no longer sends credentials embedded in a Swift package URL ([#113]).** The
   `url` of an SPM dependency (`Package.resolved` `location` / `repositoryURL`) was copied
   verbatim into `dependencies.json`, so a private-package pin such as

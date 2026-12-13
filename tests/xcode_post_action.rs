@@ -25,6 +25,7 @@
 use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
+use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
 use serde_json::json;
 use wiremock::matchers::{method, path as wm_path};
@@ -374,4 +375,132 @@ async fn binary_size_check_fail_flag_exits_40_e2e() {
     })
     .await;
     result.unwrap();
+}
+
+/// stdout of the post-action must stay the one machine-readable JSON report (the skip notice goes to
+/// stderr only): parse it and pin the registration and size-check fields.
+fn assert_clean_report(out: &std::process::Output) {
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout is the JSON report");
+    assert_eq!(v["build_registered"], true, "{v}");
+    assert_eq!(v["size_check"], "skip", "{v}");
+}
+
+/// Spec (`upload-flows.md`, Size check): an unparseable baseline body is a skip WITH a notice, never a
+/// silent one, and never a failure -- the build registers and the exit stays 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unparseable_baseline_body_skips_with_a_notice_and_exits_0_e2e() {
+    let server = MockServer::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (archive, srcroot, dsym_dir) = make_release_archive(tmp.path());
+
+    Mock::given(method("GET"))
+        .and(wm_path("/v2/apps/TKN/builds/baseline"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>proxy login</html>"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(wm_path("/v2/apps/TKN/builds"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true, "result": { "build_id": "b1" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let endpoint = server.uri();
+    let (a, s, d) = (
+        archive.to_string_lossy().into_owned(),
+        srcroot.to_string_lossy().into_owned(),
+        dsym_dir.to_string_lossy().into_owned(),
+    );
+    let out = tokio::task::spawn_blocking(move || {
+        let assert = cli()
+            .args([
+                "--endpoint",
+                &endpoint,
+                "--app-token",
+                "TKN",
+                "xcode",
+                "post-action",
+                "--force-foreground",
+                "--enable-size-check",
+                "--size-check-fail-bytes",
+                "1",
+            ])
+            .env("ACTION", "install")
+            .env("ARCHIVE_PATH", &a)
+            .env("CONFIGURATION", "Release")
+            .env("SRCROOT", &s)
+            .env("DWARF_DSYM_FOLDER_PATH", &d)
+            .assert()
+            .success()
+            .stderr(contains("Bugsee size check skipped: baseline unavailable"))
+            .stderr(contains("baseline response could not be parsed"));
+        assert.get_output().clone()
+    })
+    .await
+    .unwrap();
+    assert_clean_report(&out);
+}
+
+/// `{ build: null }` is a first build: a silent skip, no notice (spec: "no baseline (silent)").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_build_baseline_prints_no_skip_notice_e2e() {
+    let server = MockServer::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (archive, srcroot, dsym_dir) = make_release_archive(tmp.path());
+
+    Mock::given(method("GET"))
+        .and(wm_path("/v2/apps/TKN/builds/baseline"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "ok": true, "result": { "build": null } })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(wm_path("/v2/apps/TKN/builds"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true, "result": { "build_id": "b1" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let endpoint = server.uri();
+    let (a, s, d) = (
+        archive.to_string_lossy().into_owned(),
+        srcroot.to_string_lossy().into_owned(),
+        dsym_dir.to_string_lossy().into_owned(),
+    );
+    let out = tokio::task::spawn_blocking(move || {
+        let assert = cli()
+            .args([
+                "--endpoint",
+                &endpoint,
+                "--app-token",
+                "TKN",
+                "xcode",
+                "post-action",
+                "--force-foreground",
+                "--enable-size-check",
+                "--size-check-fail-bytes",
+                "1",
+            ])
+            .env("ACTION", "install")
+            .env("ARCHIVE_PATH", &a)
+            .env("CONFIGURATION", "Release")
+            .env("SRCROOT", &s)
+            .env("DWARF_DSYM_FOLDER_PATH", &d)
+            .assert()
+            .success()
+            .stderr(contains("size check skipped").not());
+        assert.get_output().clone()
+    })
+    .await
+    .unwrap();
+    assert_clean_report(&out);
 }

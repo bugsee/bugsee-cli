@@ -317,7 +317,7 @@ pub async fn put_payload(
         let body = put_resp.text().await.unwrap_or_default();
         return Err(Error::UploadServer {
             status: put_status.as_u16(),
-            message: http::truncate_for_log(&body, 512),
+            message: http::storage_error_message(&body),
         });
     }
 
@@ -876,6 +876,31 @@ mod tests {
             "must not be chunked"
         );
         assert_eq!(reqs[0].body, data);
+    }
+
+    #[tokio::test]
+    async fn put_payload_error_never_echoes_the_storage_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/put"))
+            .respond_with(ResponseTemplate::new(403).set_body_string(http::S3_SIG_BODY))
+            .mount(&server)
+            .await;
+        let (payload, _) = patterned_payload(10);
+        let client = http::build_client().unwrap();
+        let msg = put_payload(
+            &client,
+            RetryPolicy::none(),
+            &format!("{}/put", server.uri()),
+            payload.path(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(msg.contains("SignatureDoesNotMatch"), "{msg}");
+        for leak in ["ASIA", "SECRETTOKEN", "deadbeef", "X-Amz", "abc123"] {
+            assert!(!msg.contains(leak), "{leak} leaked: {msg}");
+        }
     }
 
     /// Each retry re-opens the file: the second attempt must carry the full body,

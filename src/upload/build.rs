@@ -113,6 +113,30 @@ struct ErrorPayload {
 }
 
 pub async fn run(params: Params<'_>, policy: RetryPolicy) -> Result<Outcome> {
+    run_reporting(params, policy).await.0
+}
+
+/// [`run`] that also reports whether the build got registered before the run ended, so a caller can
+/// tell "registered, a later step failed" from "never registered" when the result is an `Err`.
+/// Only the single-PUT artefact path sets `Some(id)` (`id` is empty when the server returned no build
+/// id): it is the one path with a failure step AFTER an acknowledged registration. On the chunked and
+/// register-only paths this stays `None`, which means "no registration was acknowledged", not "none
+/// exists": a 2xx with an unusable body is an error there although the server may have created the
+/// build. Read it on `Err` only.
+pub async fn run_reporting(
+    params: Params<'_>,
+    policy: RetryPolicy,
+) -> (Result<Outcome>, Option<String>) {
+    let mut registered = None;
+    let result = run_inner(params, policy, &mut registered).await;
+    (result, registered)
+}
+
+async fn run_inner(
+    params: Params<'_>,
+    policy: RetryPolicy,
+    registered: &mut Option<String>,
+) -> Result<Outcome> {
     let want_build_info = params.deps.is_some() || params.timings.is_some();
 
     // 1. Pack the upload ZIP — ONLY when shipping artefact bytes. The
@@ -207,6 +231,8 @@ pub async fn run(params: Params<'_>, policy: RetryPolicy) -> Result<Outcome> {
             &metadata,
         )
         .await?;
+        // From here the build exists server-side, whatever the artefact step does.
+        *registered = Some(reg.build_id.clone());
         if reg.artifact_endpoint.is_empty() {
             return Err(Error::UploadServer {
                 status: 0,
@@ -235,7 +261,7 @@ pub async fn run(params: Params<'_>, policy: RetryPolicy) -> Result<Outcome> {
             let text = put.text().await.unwrap_or_default();
             return Err(Error::UploadServer {
                 status: s,
-                message: http::truncate_for_log(&text, 512),
+                message: http::storage_error_message(&text),
             });
         }
         reg.into_parts()
@@ -443,7 +469,7 @@ async fn put_legacy_sidecar(
         let text = resp.text().await.unwrap_or_default();
         return Err(Error::UploadServer {
             status: s,
-            message: http::truncate_for_log(&text, 512),
+            message: http::storage_error_message(&text),
         });
     }
     Ok(())
@@ -1155,7 +1181,7 @@ mod tests {
             .await;
         Mock::given(method("PUT"))
             .and(path("/deps"))
-            .respond_with(ResponseTemplate::new(403).set_body_string("SignatureDoesNotMatch"))
+            .respond_with(ResponseTemplate::new(403).set_body_string(http::S3_SIG_BODY))
             .mount(&server)
             .await;
         let uri = server.uri();
@@ -1168,6 +1194,12 @@ mod tests {
             vec!["dependencies"]
         );
         assert!(f.iter().all(|(_, r)| r.contains("403")), "{f:?}");
+        for (_, r) in &f {
+            assert!(r.contains("SignatureDoesNotMatch"), "{r}");
+            for leak in ["ASIA", "SECRETTOKEN", "deadbeef", "X-Amz", "abc123"] {
+                assert!(!r.contains(leak), "{leak} leaked: {r}");
+            }
+        }
     }
 
     #[tokio::test]
