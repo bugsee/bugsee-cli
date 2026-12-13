@@ -673,6 +673,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn presigned_put_error_never_echoes_the_storage_body() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = write(tmp.path(), "dependencies.json", r#"{"deps":[]}"#);
+        let payload = write(
+            tmp.path(),
+            "payload.json",
+            r#"{"version":"1.0","build":"1"}"#,
+        );
+        Mock::given(method("POST"))
+            .and(path("/v2/apps/TKN/builds"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "build_info_upload_endpoint": format!("{}/sig", server.uri()) }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/sig"))
+            .respond_with(ResponseTemplate::new(403).set_body_string(http::S3_SIG_BODY))
+            .mount(&server)
+            .await;
+        let entries = vec![Entry {
+            name: "dependencies.json".into(),
+            source: deps,
+        }];
+        let uri = server.uri();
+        let params = Params {
+            endpoint: &uri,
+            app_token: Some("TKN"),
+            payload_json: Some(&payload),
+            upload_url: None,
+            entries: &entries,
+            strategy: Strategy::Zstd(11),
+            out: None,
+            dry_run: false,
+        };
+        let msg = run(params, RetryPolicy::none())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("SignatureDoesNotMatch"), "{msg}");
+        for leak in ["ASIA", "SECRETTOKEN", "deadbeef", "X-Amz", "abc123"] {
+            assert!(!msg.contains(leak), "{leak} leaked: {msg}");
+        }
+    }
+
+    #[tokio::test]
     async fn non_object_payload_json_is_input_invalid() {
         let server = MockServer::start().await;
         let tmp = tempfile::tempdir().unwrap();

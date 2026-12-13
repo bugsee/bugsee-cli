@@ -463,7 +463,13 @@ pub async fn lookup_baseline(
 
 /// The one-line notice printed when the baseline could not be used.
 fn baseline_skip_notice(e: &Error) -> String {
-    format!("Bugsee size check skipped: baseline unavailable ({e})")
+    // One line: a proxy's HTML error page in the body preview must not span several.
+    let detail: String = e
+        .to_string()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    format!("Bugsee size check skipped: baseline unavailable ({detail})")
 }
 
 /// Post-action wrapper: `Some` only for a usable baseline; every other outcome
@@ -1074,6 +1080,16 @@ mod tests {
         let uri = server.uri();
         let p = prepare(&env, &uri, "TKN", Some("com.example.app"), "Release", "").await;
         assert!(p.is_none(), "a null baseline build must skip the check");
+    }
+
+    #[test]
+    fn skip_notice_is_a_single_line() {
+        let n = baseline_skip_notice(&Error::UploadServer {
+            status: 200,
+            message: "line1\nline2\r\n\ttab".into(),
+        });
+        assert!(!n.contains(['\n', '\r', '\t']), "{n:?}");
+        assert!(n.contains("line1 line2"), "{n:?}");
     }
 
     #[test]

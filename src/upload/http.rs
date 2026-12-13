@@ -264,6 +264,22 @@ pub fn truncate_for_log(s: &str, max: usize) -> String {
     format!("{}…", &s[..end])
 }
 
+/// A run of 20+ letters/digits: the shape of a signature, key id or token fragment, never of prose.
+fn has_long_token(s: &str) -> bool {
+    let mut run = 0usize;
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() {
+            run += 1;
+            if run >= 20 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
 /// What a failed PUT to object storage may say about itself. An S3 error body (for example
 /// `SignatureDoesNotMatch`) echoes the `CanonicalRequest`, `StringToSign`, `AWSAccessKeyId` and the
 /// presigned query (`X-Amz-Credential`, `X-Amz-Security-Token`, `X-Amz-Signature`), so the body is
@@ -284,7 +300,8 @@ pub fn storage_error_message(body: &str) -> String {
     let message = tag(body, "Message").filter(|m| {
         let l = m.to_ascii_lowercase();
         m.len() <= 200
-            && !m.contains(['<', '&', '=', '/'])
+            && !m.contains(['<', '&', '=', '/', '%'])
+            && !has_long_token(m)
             && !["x-amz", "credential"].iter().any(|bad| l.contains(bad))
             && !["AKIA", "ASIA"].iter().any(|bad| m.contains(bad))
     });
@@ -399,6 +416,16 @@ pub async fn put_file(
         "{what}: more than {MAX_PUT_REDIRECTS} redirects"
     )))
 }
+
+/// A realistic S3 `SignatureDoesNotMatch` body: it echoes the presigned query and the signing
+/// inputs.
+#[cfg(test)]
+pub(crate) const S3_SIG_BODY: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>SignatureDoesNotMatch</Code>\
+<Message>The request signature we calculated does not match the signature you provided. Check your key and signing method.</Message>\
+<AWSAccessKeyId>ASIAEXAMPLEKEYID123</AWSAccessKeyId><StringToSign>AWS4-HMAC-SHA256\n20261214T000000Z\n20261214/us-east-1/s3/aws4_request\nabc123stringtosign</StringToSign>\
+<SignatureProvided>deadbeefsignature</SignatureProvided>\
+<CanonicalRequest>PUT\n/key\nX-Amz-Credential=ASIAEXAMPLEKEYID123%2F20261214&amp;X-Amz-Security-Token=SECRETTOKENVALUE&amp;X-Amz-Signature=deadbeefsignature</CanonicalRequest>\
+<RequestId>R1</RequestId></Error>";
 
 #[cfg(test)]
 mod tests {
@@ -611,15 +638,6 @@ mod tests {
         }
     }
 
-    /// A realistic S3 `SignatureDoesNotMatch` body: it echoes the presigned query and the signing
-    /// inputs.
-    const S3_SIG_BODY: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>SignatureDoesNotMatch</Code>\
-<Message>The request signature we calculated does not match the signature you provided. Check your key and signing method.</Message>\
-<AWSAccessKeyId>ASIAEXAMPLEKEYID123</AWSAccessKeyId><StringToSign>AWS4-HMAC-SHA256\n20261214T000000Z\n20261214/us-east-1/s3/aws4_request\nabc123stringtosign</StringToSign>\
-<SignatureProvided>deadbeefsignature</SignatureProvided>\
-<CanonicalRequest>PUT\n/key\nX-Amz-Credential=ASIAEXAMPLEKEYID123%2F20261214&amp;X-Amz-Security-Token=SECRETTOKENVALUE&amp;X-Amz-Signature=deadbeefsignature</CanonicalRequest>\
-<RequestId>R1</RequestId></Error>";
-
     #[test]
     fn storage_error_keeps_only_code_and_safe_message() {
         let m = storage_error_message(S3_SIG_BODY);
@@ -642,10 +660,18 @@ mod tests {
     #[test]
     fn storage_error_drops_a_message_that_carries_request_data() {
         for msg in [
-            "bad X-Amz-Credential=ASIAX/2026",
-            "key ASIAEXAMPLEKEYID123 is bad",
+            "a=b",
+            "a/b",
+            "a&b",
             "a<b",
-            "x".repeat(201).as_str(),
+            "a%2Db",
+            "see X-Amz-Foo",
+            "see x-amz-foo",
+            "the Credential was bad",
+            "key AKIA1 is bad",
+            "key ASIA1 is bad",
+            "sig deadbeefdeadbeefdead", // a 20-char run
+            "x ".repeat(101).as_str(),  // 202 bytes
         ] {
             let body = format!("<Error><Code>AccessDenied</Code><Message>{msg}</Message></Error>");
             assert_eq!(
@@ -657,6 +683,20 @@ mod tests {
         assert_eq!(
             storage_error_message("<Error><Code>AccessDenied</Code></Error>"),
             "storage error AccessDenied"
+        );
+        // Edges that are still allowed: a 19-char run, exactly 200 bytes.
+        let ok19 = "x".repeat(19);
+        let b = format!("<Code>E</Code><Message>{ok19}</Message>");
+        assert_eq!(
+            storage_error_message(&b),
+            format!("storage error E: {ok19}")
+        );
+        let m200 = "ab ".repeat(66) + "ab"; // 200 bytes
+        assert_eq!(m200.len(), 200);
+        let b = format!("<Code>E</Code><Message>{m200}</Message>");
+        assert_eq!(
+            storage_error_message(&b),
+            format!("storage error E: {m200}")
         );
     }
 
@@ -674,6 +714,11 @@ mod tests {
         }
         let long = format!("<Code>{}</Code>", "A".repeat(65));
         assert_eq!(storage_error_message(&long), fixed);
+        let ok64 = format!("<Code>{}</Code>", "A".repeat(64));
+        assert_eq!(
+            storage_error_message(&ok64),
+            format!("storage error {}", "A".repeat(64))
+        );
     }
 
     #[test]

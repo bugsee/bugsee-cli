@@ -392,6 +392,37 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    #[tokio::test]
+    async fn chunk_put_error_never_echoes_the_storage_body() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/c"))
+            .respond_with(ResponseTemplate::new(403).set_body_string(http::S3_SIG_BODY))
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("a.zip");
+        std::fs::write(&file, [1u8, 2, 3, 4]).unwrap();
+        let client = http::build_client().unwrap();
+        let msg = put_chunk(
+            &client,
+            RetryPolicy::none(),
+            &file,
+            0,
+            4,
+            &format!("{}/c", server.uri()),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(msg.contains("SignatureDoesNotMatch"), "{msg}");
+        for leak in ["ASIA", "SECRETTOKEN", "deadbeef", "X-Amz", "abc123"] {
+            assert!(!msg.contains(leak), "{leak} leaked: {msg}");
+        }
+    }
+
     #[test]
     fn hashes_match_sha1_of_each_block_and_are_deterministic() {
         let tmp = tempfile::tempdir().unwrap();
