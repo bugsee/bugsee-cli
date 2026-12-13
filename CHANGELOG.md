@@ -15,7 +15,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   same evaluator and prints a `pass`/`warn`/`fail`/`skipped` verdict (`--json`). Exit 0 for pass, warn and
   skipped, 40 for fail; an unreachable server is `skipped` (`baseline_unavailable`) and never fails the
   build unless `--fail-on-error` (21/30/31). `--exclude-uuid` is forwarded to the baseline lookup only
-  when given. `xcode post-action`'s own baseline lookup now also retries. **New capability: an integrator
+  when given. `xcode post-action`'s own baseline lookup now also retries (2 attempts). **New capability: an integrator
   must raise its minimum CLI version to the release containing it.**
 
 ### Fixed

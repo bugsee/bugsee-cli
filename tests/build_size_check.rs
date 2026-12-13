@@ -376,3 +376,97 @@ fn help_documents_the_exit_codes_and_env_vars() {
         assert!(text.contains(needle), "--help lacks {needle:?}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_build_baseline_is_a_bare_null_and_size_check_stdout_needs_json() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(BASELINE_PATH))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "ok": true, "result": { "build": null } })),
+        )
+        .mount(&server)
+        .await;
+    let (code, json, _) = run(
+        &server.uri(),
+        &["baseline", "--package-id", "p", "--format", "js"],
+        &[],
+    )
+    .await;
+    // No `unavailable` key: that is how "no baseline" differs from an outage.
+    assert_eq!((code, json), (0, json!({ "build": null })));
+
+    // Without --json nothing at all goes to stdout.
+    let uri = server.uri();
+    let out = tokio::task::spawn_blocking(move || {
+        common::cli()
+            .args([
+                "--endpoint",
+                &uri,
+                "--app-token",
+                "TKN",
+                "build",
+                "size-check",
+            ])
+            .args([
+                "--package-id",
+                "p",
+                "--format",
+                "js",
+                "--artifact-size",
+                "5",
+                "--fail-pct",
+                "1",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty(), "{:?}", out.stdout);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn baseline_fail_on_error_and_a_rejected_token_exit_with_their_codes() {
+    let (code, json, _) = run(
+        "http://127.0.0.1:1",
+        &[
+            "baseline",
+            "--package-id",
+            "p",
+            "--format",
+            "js",
+            "--fail-on-error",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!((code, json), (31, Value::Null));
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(BASELINE_PATH))
+        .respond_with(
+            ResponseTemplate::new(404).set_body_json(
+                json!({ "ok": false, "error": { "type": "ApplicationNotFoundError" } }),
+            ),
+        )
+        .mount(&server)
+        .await;
+    let (code, json, _) = run(
+        &server.uri(),
+        &[
+            "baseline",
+            "--package-id",
+            "p",
+            "--format",
+            "js",
+            "--fail-on-error",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!((code, json), (21, Value::Null));
+}

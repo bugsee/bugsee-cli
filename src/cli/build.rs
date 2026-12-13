@@ -517,7 +517,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(code(&err), 40);
         assert!(err.to_string().contains("fail threshold 10%"), "{err}");
-        // A warning gate alone warns and exits 0.
+        // A warning gate alone warns and exits 0 (verdict pinned in the binary tests).
         let mut a = size_args(Some(1100), None);
         a.warning_bytes = Some("50".into());
         run_size(&server, a, &[]).await.unwrap();

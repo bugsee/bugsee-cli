@@ -494,7 +494,12 @@ pub async fn prepare(
         app_token,
         package_id,
         build_configuration,
-        RetryPolicy::default(),
+        // Two attempts, not the default four: a foreground archive must not
+        // wait minutes on an unreachable host for an advisory check.
+        RetryPolicy {
+            max_attempts: 2,
+            ..RetryPolicy::default()
+        },
     )
     .await
 }
@@ -920,6 +925,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/v2/apps/TKN/builds/baseline"))
             .respond_with(ResponseTemplate::new(500))
+            .expect(3)
             .mount(&server)
             .await;
         let env = env_of(&[
