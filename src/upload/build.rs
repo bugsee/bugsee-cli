@@ -113,6 +113,27 @@ struct ErrorPayload {
 }
 
 pub async fn run(params: Params<'_>, policy: RetryPolicy) -> Result<Outcome> {
+    run_reporting(params, policy).await.0
+}
+
+/// [`run`] that also reports whether the build got registered before the run ended, so a caller can
+/// tell "registered, a later step failed" from "never registered" when the result is an `Err`.
+/// `Some(id)` once the server accepted the registration (`id` is empty when it signed an endpoint
+/// but returned no build id); `None` when it never did.
+pub async fn run_reporting(
+    params: Params<'_>,
+    policy: RetryPolicy,
+) -> (Result<Outcome>, Option<String>) {
+    let mut registered = None;
+    let result = run_inner(params, policy, &mut registered).await;
+    (result, registered)
+}
+
+async fn run_inner(
+    params: Params<'_>,
+    policy: RetryPolicy,
+    registered: &mut Option<String>,
+) -> Result<Outcome> {
     let want_build_info = params.deps.is_some() || params.timings.is_some();
 
     // 1. Pack the upload ZIP — ONLY when shipping artefact bytes. The
@@ -207,6 +228,8 @@ pub async fn run(params: Params<'_>, policy: RetryPolicy) -> Result<Outcome> {
             &metadata,
         )
         .await?;
+        // From here the build exists server-side, whatever the artefact step does.
+        *registered = Some(reg.build_id.clone());
         if reg.artifact_endpoint.is_empty() {
             return Err(Error::UploadServer {
                 status: 0,

@@ -303,3 +303,84 @@ async fn upload_build_json_reports_registered_build_with_a_failed_sidecar() {
         .is_empty());
     assert_eq!(v["dry_run"], false);
 }
+
+fn upload_build_json(uri: String, payload: String, artifact: String) -> std::process::Output {
+    cli()
+        .args([
+            "--app-token",
+            "TKN",
+            "--endpoint",
+            &uri,
+            "upload",
+            "build",
+            "--payload-json",
+            &payload,
+            "--artifact",
+            &artifact,
+            "--json",
+        ])
+        .output()
+        .unwrap()
+}
+
+/// `upload build --json`: the artefact PUT fails AFTER the registration succeeded. stdout still
+/// carries the JSON object (`build_registered: true`, the id, an `error`) and the exit stays non-zero,
+/// so the caller can tell this from a build that never registered.
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_build_json_prints_the_object_when_the_artefact_put_fails_after_registration() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "result": { "build_id": "b-put", "endpoint": format!("{}/art", server.uri()) }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(wm_path("/art"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = write(tmp.path(), "p.json", r#"{"uuid":"abc"}"#);
+    let artifact = write(tmp.path(), "app.apk", "bytes");
+    let uri = server.uri();
+    let out = tokio::task::spawn_blocking(move || upload_build_json(uri, payload, artifact))
+        .await
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "the artefact is the primary payload: {out:?}"
+    );
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout is one JSON object");
+    assert_eq!(v["build_registered"], true);
+    assert_eq!(v["build_id"], "b-put");
+    assert_eq!(v["dry_run"], false);
+    assert_eq!(v["sidecar_failures"], serde_json::json!([]));
+    let err = v["error"].as_str().expect("an error field");
+    assert!(err.contains("403"), "{err}");
+}
+
+/// A registration that never succeeded prints nothing on stdout, even with `--json`.
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_build_json_prints_nothing_when_registration_fails() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = write(tmp.path(), "p.json", r#"{"uuid":"abc"}"#);
+    let artifact = write(tmp.path(), "app.apk", "bytes");
+    let uri = server.uri();
+    let out = tokio::task::spawn_blocking(move || upload_build_json(uri, payload, artifact))
+        .await
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        out.stdout.is_empty(),
+        "{:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}

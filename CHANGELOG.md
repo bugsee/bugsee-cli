@@ -7,6 +7,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+- **`xcode post-action` size check: an unusable baseline is a skip with a notice (#133).** When the baseline
+  lookup cannot be used (an unparseable or `build`-less response body, a non-2xx answer, an unreachable
+  server), a `Bugsee size check skipped: baseline unavailable (...)` line now goes to stderr instead of
+  only a low-level log line, so a broken or proxied response no longer looks like a first build. The exit
+  code is unchanged.
+- **`upload build --json` prints its object on a failure after registration too (#135).** When the build
+  registered but a later step failed (the artefact PUT), stdout now carries the JSON object with
+  `build_registered: true`, the `build_id` and an `error` field; the exit code stays non-zero. An error
+  before registration still prints nothing.
 - **`xcode post-action` size check: send `exclude_uuid` on the baseline request (#123).** The uuid of the
   build about to be registered is now passed as `exclude_uuid` (only when non-blank; the server answers a
   blank value with 400), so a CI re-run of a build that failed its size check no longer picks up its own

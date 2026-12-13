@@ -130,10 +130,12 @@ pub enum UploadCommand {
 
         /// Print a machine-readable outcome on stdout (one JSON object) instead of the bare build id:
         /// `{"build_registered":bool,"build_id":str|null,"sidecar_failures":[{"sidecar","reason"}],
-        /// "dry_run":bool}` (`sidecar` is `"dependencies"` or `"timings"`; printed only on exit 0 -- on any
-        /// error stdout is empty). A sidecar (deps/timings) failure after a successful registration still
-        /// exits 0 -- the build IS registered -- and is listed here, so a caller never has to parse
-        /// stderr nor retry (a second registration POST can double-register).
+        /// "dry_run":bool}` (`sidecar` is `"dependencies"` or `"timings"`). A sidecar (deps/timings)
+        /// failure after a successful registration still exits 0 -- the build IS registered -- and is
+        /// listed here, so a caller never has to parse stderr nor retry (a second registration POST can
+        /// double-register). When a later step fails after registration (e.g. the artefact PUT) the
+        /// object is still printed, with `build_registered` true, the `build_id` and an extra
+        /// `"error":str`, and the exit code stays non-zero. An error before registration prints nothing.
         #[arg(long)]
         json: bool,
     },
@@ -299,7 +301,20 @@ pub async fn dispatch(
                 dry_run,
                 out: out.as_deref(),
             };
-            let outcome = build::run(params, RetryPolicy::default()).await?;
+            let (result, registered) = build::run_reporting(params, RetryPolicy::default()).await;
+            let outcome = match result {
+                Ok(o) => o,
+                Err(e) => {
+                    // The build IS registered: say so on stdout (it carries the build id) so the
+                    // caller can tell this from "never registered". The exit stays non-zero.
+                    if json {
+                        if let Some(id) = &registered {
+                            println!("{}", render_failed_build_json(id, &e));
+                        }
+                    }
+                    return Err(e.into());
+                }
+            };
             // stdout carries the build id (or, with --json, the full outcome) so the producer
             // can correlate.
             if let Some(line) = render_build_outcome(&outcome, json) {
@@ -344,6 +359,21 @@ fn render_build_outcome(outcome: &build::Outcome, json: bool) -> Option<String> 
             .to_string(),
         ),
     }
+}
+
+/// The `--json` object for a run that failed AFTER the build registered. Same fields as the success
+/// object, plus `error` (the failure's message); `sidecar_failures` is empty because the sidecars
+/// were never reached.
+fn render_failed_build_json(build_id: &str, error: &crate::error::Error) -> String {
+    serde_json::json!({
+        "build_registered": true,
+        // An empty id means the server accepted the registration without returning one.
+        "build_id": if build_id.is_empty() { None } else { Some(build_id) },
+        "sidecar_failures": [],
+        "dry_run": false,
+        "error": error.to_string(),
+    })
+    .to_string()
 }
 
 /// Parse a `NAME=PATH` sidecar spec. The name must be a clean filename (no path
@@ -407,6 +437,25 @@ mod tests {
         let clean: serde_json::Value =
             serde_json::from_str(&render_build_outcome(&uploaded(vec![]), true).unwrap()).unwrap();
         assert_eq!(clean["sidecar_failures"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn failed_json_keeps_the_registration_and_carries_the_error() {
+        let e = crate::error::Error::UploadServer {
+            status: 500,
+            message: "boom".into(),
+        };
+        let v: serde_json::Value =
+            serde_json::from_str(&render_failed_build_json("b1", &e)).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"build_registered": true, "build_id": "b1",
+                "sidecar_failures": [], "dry_run": false, "error": e.to_string()})
+        );
+        let no_id: serde_json::Value =
+            serde_json::from_str(&render_failed_build_json("", &e)).unwrap();
+        assert_eq!(no_id["build_id"], serde_json::Value::Null);
+        assert_eq!(no_id["build_registered"], true);
     }
 
     #[test]
