@@ -18,6 +18,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   when given. `xcode post-action`'s own baseline lookup now also retries (2 attempts, shared with `build`). **New capability: an integrator
   must raise its minimum CLI version to the release containing it.**
 
+### Fixed
+- **`ios-deps`: Carthage `git`/`binary` entries use the repo basename as `name`/`id` (#117, #130).**
+  `name` (so `id`, the dedupe and build-over-build diff key) was the whole redacted url, so the same
+  `Cartfile.resolved` produced different entries with and without the CLI. It is now the last path
+  segment of the redacted location (`.git` stripped for `git`), exactly as the Python agent: `git
+  "https://h/org/Foo.git"` is `library::Foo`, `binary ".../Bin.json"` is `library::Bin.json`, a
+  `github "owner/repo"` shorthand keeps `owner/repo`. The remote `url` (redacted; never for a local
+  path or `file:` url) and `spm` ecosystem are unchanged; `binary` has neither. Lines of any other
+  kind are skipped, as the agent does. Two local repos with the same basename now share an `id`.
+
 ### Security
 - **`ios-deps` no longer sends credentials embedded in a Swift package URL ([#113]).** The
   `url` of an SPM dependency (`Package.resolved` `location` / `repositoryURL`) was copied
@@ -58,8 +68,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   emitted; it is derived from the already credential-sanitised `name` ([#113]), so no
   secret-bearing value is added. When dedup adopts an SPM `url` over a CocoaPods entry, the
   ecosystem follows the url, but a url-bearing yet unscannable entry (a branch-only pin) never
-  displaces a scannable CocoaPods one. Unlike this CLI, the Python agent still tags every pod and
-  every local and url-less SPM pin, and every Carthage `git` entry (local paths and bare names included), `spm`.
+  displaces a scannable CocoaPods one. The Python agent
+  (bugsee-cocoa#365) now matches this CLI for forked/local pods and for `Package.resolved` pins; the
+  one remaining difference is a Carthage `git` entry given as a bare name or as `host/path` (no
+  `://`), which the agent still tags `spm` with a `url` and this CLI lists without either.
 
 ## [0.9.0] - 2026-11-04
 

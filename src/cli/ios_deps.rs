@@ -833,7 +833,10 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
             continue;
         };
         let kind = captures.get(1).map(|m| m.as_str()).unwrap_or("");
-        let mut name = captures
+        if !matches!(kind, "github" | "git" | "binary") {
+            continue; // Carthage knows only these three; the Python agent skips the rest
+        }
+        let name = captures
             .get(2)
             .map(|m| m.as_str())
             .unwrap_or("")
@@ -847,8 +850,9 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
         // Keep the RAW value: `is_remote_origin` judges local-ness on it as well as
         // on the sanitised name (stripping a `user@` can leave a local path).
         let raw_name = name.clone();
-        match sanitize_dep_url(&name) {
-            Some(clean) => name = clean,
+        // `loc` is the redacted location; `name` is derived from it below.
+        let loc = match sanitize_dep_url(&name) {
+            Some(clean) => clean,
             None => {
                 // Not the raw line: it may hold a secret.
                 tracing::warn!(
@@ -856,32 +860,51 @@ pub fn parse_cartfile_resolved(path: &Path) -> Vec<DepEntry> {
                 );
                 continue;
             }
-        }
+        };
         let version = captures.get(3).map(|m| m.as_str().to_string());
+        // `name` (hence `id`, the dedupe / build-over-build diff key) is the same as the
+        // BugseeAgent's: the last path segment of the redacted location, with `.git`
+        // stripped for `git`. A `github "owner/repo"` shorthand keeps `owner/repo`, and
+        // a `github "<full url>"` takes the last segment as is (agent behaviour).
+        let last_segment = |s: &str| {
+            s.trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .to_string()
+        };
+        let name = match kind {
+            "github" if !loc.contains("://") => loc.clone(),
+            "git" => {
+                let seg = last_segment(&loc);
+                seg.strip_suffix(".git").map(str::to_string).unwrap_or(seg)
+            }
+            _ => last_segment(&loc),
+        };
         // github/git origins have a Git URL, so they ride OSV's URL-keyed
         // `SwiftURL` matching as `spm` (same as the agent, bar local paths). A `binary`
-        // origin has no Git URL: listed, never scanned. `name` is already
+        // origin has no Git URL: listed, never scanned. `loc` is already
         // credential-sanitised above, and the url is derived from it, so no
         // raw (secret-bearing) value ever reaches `url`.
         let (ecosystem, url) = match kind {
             // A full URL, not an owner that merely starts with "http"
             // (`httpswift/swifter`).
-            "github" if name.contains("://") => {
-                if is_remote_origin(&raw_name, &name) {
-                    (Some(ECOSYSTEM_SPM.to_string()), Some(name.clone()))
+            "github" if loc.contains("://") => {
+                if is_remote_origin(&raw_name, &loc) {
+                    (Some(ECOSYSTEM_SPM.to_string()), Some(loc.clone()))
                 } else {
                     (None, None) // `github "file:///x"`: a local URL, never scanned
                 }
             }
             "github" => (
                 Some(ECOSYSTEM_SPM.to_string()),
-                Some(format!("https://github.com/{name}")),
+                Some(format!("https://github.com/{loc}")),
             ),
             // A local-path remote has no registry to resolve it: list only.
             // Same remote rule as Package.resolved (`is_remote_origin`): a bare
             // `LocalRepo` / `host/path` is not one OSV could match either.
-            "git" if is_remote_origin(&raw_name, &name) => {
-                (Some(ECOSYSTEM_SPM.to_string()), Some(name.clone()))
+            "git" if is_remote_origin(&raw_name, &loc) => {
+                (Some(ECOSYSTEM_SPM.to_string()), Some(loc.clone()))
             }
             _ => (None, None),
         };
@@ -1552,21 +1575,106 @@ mod tests {
         let names: Vec<_> = e.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(
             names,
-            [
-                "/Users/me/lib@v2/Foo",
-                "/Users/me/other@v2/Foo",
-                "ssh://github.com/org/q.git",
-                "ssh://github.com/org/q.git",
-                "ssh://host/o/r",
-                "host:org/r.git",
-                "host:org/scp.git",
-                "https://host/org/repo.git",
-                "https://host/x.json"
-            ]
+            ["Foo", "Foo", "q", "q", "r", "r", "scp", "repo", "x.json"]
         );
         assert!(e
             .iter()
             .all(|d| !d.id.contains("tok") && !d.id.contains("SECRET")));
+        // The redacted url (not the name) carries the remote origin; local paths never emit one.
+        let urls: Vec<_> = e.iter().map(|d| d.url.as_deref()).collect();
+        assert_eq!(
+            urls,
+            [
+                None,
+                None,
+                Some("ssh://github.com/org/q.git"),
+                Some("ssh://github.com/org/q.git"),
+                Some("ssh://host/o/r"),
+                None,
+                None,
+                Some("https://host/org/repo.git"),
+                None
+            ]
+        );
+    }
+
+    fn cartfile(body: &str) -> Vec<DepEntry> {
+        let tmp = TempDir::new().unwrap();
+        let path = write_fixture(tmp.path(), "Cartfile.resolved", body);
+        parse_cartfile_resolved(&path)
+    }
+
+    fn by_name<'a>(e: &'a [DepEntry], name: &str) -> &'a DepEntry {
+        e.iter()
+            .find(|d| d.name == name)
+            .unwrap_or_else(|| panic!("no entry {name}"))
+    }
+
+    #[test]
+    fn cartfile_name_is_the_basename_like_the_python_agent() {
+        let e = cartfile(
+            "git \"https://example.com/org/private.git\" \"1.0\"\n\
+             git \"https://example.com/org/noext\" \"1.1\"\n\
+             git \"https://example.com/org/trail.git/\" \"1.2\"\n\
+             git \"git@host.com:org/scp.git\" \"1.3\"\n\
+             git \"/Users/me/Local.git\" \"1.4\"\n\
+             binary \"https://example.com/MyBin.json\" \"2.0\"\n\
+             binary \"https://example.com/Spec.git\" \"2.1\"\n\
+             github \"https://ghe.example.com/team/Internal.git\" \"3.0\"\n\
+             github \"ReactiveCocoa/ReactiveCocoa\" \"v2\"\n",
+        );
+        let ids: Vec<_> = e.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "library::private",
+                "library::noext",
+                "library::trail",
+                "library::scp",
+                "library::Local",
+                "library::MyBin.json",
+                "library::Spec.git", // binary: no `.git` stripping
+                // agent: a github full URL takes the last segment WITHOUT stripping `.git`
+                "library::Internal.git",
+                "library::ReactiveCocoa/ReactiveCocoa",
+            ]
+        );
+    }
+
+    #[test]
+    fn cartfile_url_and_ecosystem_follow_the_agent_and_the_spec() {
+        let e = cartfile(
+            "git \"https://u:tok@example.com/org/private.git?t=1\" \"1.0\"\n\
+             git \"/Users/alice/Local\" \"1.1\"\n\
+             git \"file:///Users/alice/Fork.git\" \"1.2\"\n\
+             github \"file:///Users/alice/Repo\" \"1.3\"\n\
+             github \"ReactiveCocoa/ReactiveCocoa\" \"v2\"\n\
+             binary \"https://example.com/MyBin.json\" \"2.0\"\n",
+        );
+        let p = by_name(&e, "private");
+        assert_eq!(
+            p.url.as_deref(),
+            Some("https://example.com/org/private.git")
+        );
+        assert_eq!(p.ecosystem.as_deref(), Some("spm"));
+        for n in ["Local", "Fork", "Repo", "MyBin.json"] {
+            let d = by_name(&e, n);
+            assert!(d.url.is_none() && d.ecosystem.is_none(), "{n}");
+        }
+        let r = by_name(&e, "ReactiveCocoa/ReactiveCocoa");
+        assert_eq!(
+            r.url.as_deref(),
+            Some("https://github.com/ReactiveCocoa/ReactiveCocoa")
+        );
+        assert_eq!(r.ecosystem.as_deref(), Some("spm"));
+    }
+
+    #[test]
+    fn cartfile_unknown_kind_is_skipped_like_the_agent() {
+        let e =
+            cartfile("hg \"https://example.com/x\" \"1\"\ngit \"https://example.com/y\" \"1\"\n");
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].name, "y");
     }
 
     #[test]
@@ -1825,7 +1933,8 @@ mod tests {
             .map(|e| (e.name.as_str(), e.version.as_deref().unwrap_or("")))
             .collect();
         assert_eq!(names["ReactiveCocoa/ReactiveCocoa"], "v2.3.1");
-        assert_eq!(names["https://example.com/private.git"], "1.0.0");
+        assert_eq!(names["private"], "1.0.0");
+        assert_eq!(names["MyBin.json"], "1.0.0");
         // All Carthage entries direct.
         assert!(entries.iter().all(|e| e.direct));
     }
@@ -2907,13 +3016,13 @@ mod tests {
                 d.name
             );
         }
-        let ok = e.iter().find(|d| d.name.ends_with("ok.git")).unwrap();
+        let ok = e.iter().find(|d| d.name == "ok").unwrap();
         assert_eq!(ok.url.as_deref(), Some("https://host/org/ok.git"));
         assert_eq!(ok.ecosystem.as_deref(), Some("spm"));
     }
 
     #[test]
-    fn cartfile_local_paths_with_at_stay_distinct_and_unscanned() {
+    fn cartfile_local_paths_with_at_are_unscanned_and_urlless() {
         let tmp = TempDir::new().unwrap();
         let path = write_fixture(
             tmp.path(),
@@ -2924,9 +3033,10 @@ mod tests {
         );
         let e = parse_cartfile_resolved(&path);
         assert_eq!(e.len(), 3);
-        assert_ne!(e[0].id, e[1].id);
-        assert_eq!(e[0].name, "/Users/me/lib@v2/Foo");
-        assert_eq!(e[1].name, "/Users/me/other@v2/Foo");
+        // Basename names, as the agent: two local repos sharing a basename share an id
+        // (the merge keeps one); the full path never reaches `name`/`id`.
+        let names: Vec<_> = e.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["Foo", "Foo", "C:\\\\dev\\\\lib"]);
         for d in &e {
             assert_eq!((&d.ecosystem, &d.url), (&None, &None), "{}", d.name);
         }
