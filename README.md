@@ -416,7 +416,7 @@ With `--json`, stdout carries one document (the human line always goes to stderr
  "triggered_by":"warning threshold 5%","thresholds":{"warning_pct":5.0,"fail_pct":null,"warning_bytes":null,"fail_bytes":null}}
 ```
 
-`verdict` is `pass`, `warn`, `fail` or `skipped`; a skip carries `reason` = `no_thresholds`,
+`verdict` is the authority (`delta_pct` is a raw float; the gates compare exactly) and is `pass`, `warn`, `fail` or `skipped`; a skip carries `reason` = `no_thresholds`,
 `no_baseline`, `baseline_has_no_size` or `baseline_unavailable`.
 
 | Exit | Meaning |
@@ -424,7 +424,7 @@ With `--json`, stdout carries one document (the human line always goes to stderr
 | 0    | `pass`, `warn` or `skipped` — **an outage is `skipped`, never a failure** |
 | 2    | usage error (unknown flag) |
 | 40   | `fail` — a configured FAIL threshold was crossed |
-| 20   | invalid input (missing token / package id / format / artefact size, malformed threshold) |
+| 20   | invalid input (missing token / package id / format / artefact size, malformed threshold *flag*; a malformed `BUGSEE_SIZE_CHECK_*` variable just disables its gate) |
 | 21 / 30 / 31 | only with `--fail-on-error`: token rejected / server error / network failure (stdout stays empty) |
 
 ### `xcode post-action`
