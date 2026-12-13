@@ -2,9 +2,10 @@
 //!
 //! Registers the build (`POST /v2/apps/<token>/builds`) and PUTs the build
 //! artefact to the presigned URL the registration returns. One registration
-//! also yields the signed build-info endpoint, so when `--deps`/`--timings`
-//! are supplied this drives the build-info bundle in the SAME flow (pre-signed
-//! mode) — no second registration.
+//! also yields the signed sidecar endpoints, so when `--deps`/`--timings` are
+//! supplied they ship in the SAME flow (pre-signed mode) — no second
+//! registration: in the build-info bundle when the server offers it, else as
+//! gzipped per-sidecar uploads (the server's bundle kill switch may be off).
 //!
 //! The producer (Gradle plugin) owns *what* to upload (the metadata body, which
 //! files); the CLI owns *how* (ZIP packing, zstd, the registration handshake,
@@ -28,9 +29,24 @@ use crate::upload::{build_info, chunked};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// Artefact PUT to the presigned URL; carries the server's build id.
-    Uploaded { build_id: String },
+    /// The build IS registered (and the artefact shipped, when requested).
+    /// `sidecar_failures` lists sidecars (deps/timings) that did not land —
+    /// a sidecar problem never un-registers the build; callers surface it as a
+    /// warning, not as a failed registration.
+    Uploaded {
+        build_id: String,
+        sidecar_failures: Vec<SidecarFailure>,
+    },
     /// `--dry-run`: artefact ZIP packed but no network I/O performed.
     DryRun,
+}
+
+/// A supplied sidecar that did not upload after the build was registered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidecarFailure {
+    /// `"dependencies"` or `"timings"`.
+    pub sidecar: &'static str,
+    pub reason: String,
 }
 
 /// Parameters for a single-PUT build upload.
@@ -53,8 +69,8 @@ pub struct Params<'a> {
     pub request_artifact_upload: bool,
     /// Optional R8/ProGuard `mapping.txt`, packed (zstd) alongside the artefact.
     pub mapping: Option<&'a Path>,
-    /// Optional build-info sidecars — when present, the build-info bundle is
-    /// uploaded to the signed endpoint from the same registration.
+    /// Optional build-info sidecars — when present, they are uploaded from the
+    /// same registration: via the bundle endpoint, or the per-sidecar endpoints.
     pub deps: Option<&'a Path>,
     pub timings: Option<&'a Path>,
     /// Compression strategy for the mapping entry + the build-info bundle.
@@ -76,6 +92,16 @@ struct Registration {
     build_id: String,
     artifact_endpoint: String,
     build_info_endpoint: String,
+    dependencies_endpoint: String,
+    timings_endpoint: String,
+}
+
+/// The signed endpoints a registration returned for the build-info sidecars.
+#[derive(Debug, Default)]
+struct SidecarEndpoints {
+    build_info: String,
+    dependencies: String,
+    timings: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -139,10 +165,10 @@ pub async fn run(params: Params<'_>, policy: RetryPolicy) -> Result<Outcome> {
     // producer's JSON + the `request_*_upload` flags the CLI owns.
     let metadata = build_metadata(&params, want_build_info).await?;
 
-    // 2. Register the build and learn the build id + signed build-info endpoint.
+    // 2. Register the build and learn the build id + the signed sidecar endpoints.
     //    When shipping, also upload the artefact (chunked or single-PUT). Both
-    //    transports yield the same two facts, so step 3 is identical for either.
-    let (build_id, build_info_endpoint) = if !params.request_artifact_upload {
+    //    transports yield the same facts, so step 3 is identical for either.
+    let (build_id, endpoints) = if !params.request_artifact_upload {
         // Register-only: a single POST creates the build record (with the
         // producer's uuid / artifact_size); no artefact bytes ship.
         let reg = register_single(
@@ -153,7 +179,7 @@ pub async fn run(params: Params<'_>, policy: RetryPolicy) -> Result<Outcome> {
             &metadata,
         )
         .await?;
-        (reg.build_id, reg.build_info_endpoint)
+        reg.into_parts()
     } else if params.chunked {
         let out = chunked::upload(
             &client,
@@ -164,7 +190,14 @@ pub async fn run(params: Params<'_>, policy: RetryPolicy) -> Result<Outcome> {
             &metadata,
         )
         .await?;
-        (out.build_id, out.build_info_endpoint)
+        (
+            out.build_id,
+            SidecarEndpoints {
+                build_info: out.build_info_endpoint,
+                dependencies: out.dependencies_endpoint,
+                timings: out.timings_endpoint,
+            },
+        )
     } else {
         let reg = register_single(
             &client,
@@ -205,7 +238,7 @@ pub async fn run(params: Params<'_>, policy: RetryPolicy) -> Result<Outcome> {
                 message: http::truncate_for_log(&text, 512),
             });
         }
-        (reg.build_id, reg.build_info_endpoint)
+        reg.into_parts()
     };
     tracing::info!(
         %build_id,
@@ -214,11 +247,54 @@ pub async fn run(params: Params<'_>, policy: RetryPolicy) -> Result<Outcome> {
         "build registered"
     );
 
-    // 3. Build-info bundle, from the SAME registration (pre-signed mode) — no
-    //    second build registration. Only when sidecars were supplied AND the
-    //    server signed the endpoint (the org's build-info flag is on);
-    //    otherwise the producer's native/legacy path covers deps/timings.
-    if want_build_info && !build_info_endpoint.is_empty() {
+    // 3. Sidecars (deps/timings), from the SAME registration — no second build
+    //    registration. The server decides the transport (its global
+    //    `buildInfoBundleEnabled` kill switch): when it signs the bundle
+    //    endpoint everything rides one zstd ZIP; when it does not, it signs the
+    //    per-sidecar endpoints instead (we asked for both) and each file is
+    //    gzipped and PUT individually. A sidecar the user supplied that the
+    //    server offered NO endpoint for is reported with a warning — never
+    //    dropped silently.
+    // A sidecar failure NEVER fails the run: the build is registered (and the
+    // artefact shipped), so it is reported on the outcome + as a warning.
+    let sidecar_failures = if want_build_info {
+        upload_sidecars(&client, policy, &params, &build_id, &endpoints).await
+    } else {
+        Vec::new()
+    };
+
+    Ok(Outcome::Uploaded {
+        build_id,
+        sidecar_failures,
+    })
+}
+
+impl Registration {
+    fn into_parts(self) -> (String, SidecarEndpoints) {
+        (
+            self.build_id,
+            SidecarEndpoints {
+                build_info: self.build_info_endpoint,
+                dependencies: self.dependencies_endpoint,
+                timings: self.timings_endpoint,
+            },
+        )
+    }
+}
+
+/// Ship the supplied deps/timings sidecars over whichever transport the server
+/// offered: the bundle when `build_info` is signed, otherwise the legacy
+/// per-sidecar endpoints, otherwise a loud warning. Never errors: returns the
+/// sidecars that did NOT land (no endpoint offered, or the PUT failed) — the
+/// build is already registered by then.
+async fn upload_sidecars(
+    client: &reqwest::Client,
+    policy: RetryPolicy,
+    params: &Params<'_>,
+    build_id: &str,
+    endpoints: &SidecarEndpoints,
+) -> Vec<SidecarFailure> {
+    if !endpoints.build_info.is_empty() {
         let mut bi_entries: Vec<build_info::Entry> = Vec::new();
         if let Some(d) = params.deps {
             bi_entries.push(build_info::Entry {
@@ -236,27 +312,147 @@ pub async fn run(params: Params<'_>, policy: RetryPolicy) -> Result<Outcome> {
             endpoint: params.endpoint,
             app_token: Some(params.app_token),
             payload_json: None,
-            upload_url: Some(build_info_endpoint.as_str()),
+            upload_url: Some(endpoints.build_info.as_str()),
             entries: &bi_entries,
             strategy: params.strategy,
             out: None,
             dry_run: false,
         };
-        build_info::run(bi, policy).await?;
-        tracing::info!("build-info bundle uploaded (same registration)");
-    } else if want_build_info {
+        match build_info::run(bi, policy).await {
+            Ok(_) => {
+                tracing::info!("build-info bundle uploaded (same registration)");
+                return Vec::new();
+            }
+            // The bundle failed in transit: the per-sidecar endpoints (signed
+            // alongside it) are the soak fallback, so the statuses the server set
+            // to `uploading` do not stay stuck. Nothing to fall back to = failure.
+            Err(e) if has_fallback(params, endpoints) => {
+                tracing::warn!(
+                    %build_id, error = %e,
+                    "build-info bundle upload failed; falling back to per-sidecar endpoints"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    %build_id, error = %e,
+                    "build registered, but the build-info bundle upload failed: \
+                     deps/timings were NOT uploaded"
+                );
+                return [("dependencies", params.deps), ("timings", params.timings)]
+                    .into_iter()
+                    .filter(|(_, src)| src.is_some())
+                    .map(|(sidecar, _)| SidecarFailure {
+                        sidecar,
+                        reason: e.to_string(),
+                    })
+                    .collect();
+            }
+        }
+    } else {
         tracing::info!(
-            "build-info sidecars supplied but no signed build_info_upload_endpoint; \
-             leaving deps/timings to the producer's legacy path"
+            "server did not offer the build-info bundle endpoint (bundle disabled \
+             server-side); trying the per-sidecar upload endpoints"
         );
     }
+    let mut failures = Vec::new();
+    for (label, source, endpoint) in [
+        ("dependencies", params.deps, endpoints.dependencies.as_str()),
+        ("timings", params.timings, endpoints.timings.as_str()),
+    ] {
+        let Some(source) = source else { continue };
+        if endpoint.is_empty() {
+            tracing::warn!(
+                %build_id,
+                sidecar = label,
+                "build registered, but the {label} sidecar was NOT uploaded: the server \
+                 offered neither a build-info bundle endpoint nor a `{label}` upload \
+                 endpoint"
+            );
+            failures.push(SidecarFailure {
+                sidecar: label,
+                reason: "the server offered no upload endpoint for it".into(),
+            });
+            continue;
+        }
+        // One failed sidecar must not stop the others from being tried.
+        match put_legacy_sidecar(client, policy, label, source, endpoint).await {
+            Ok(()) => tracing::info!(sidecar = label, "sidecar uploaded (per-sidecar endpoint)"),
+            Err(e) => {
+                tracing::warn!(
+                    %build_id, sidecar = label, error = %e,
+                    "build registered, but the {label} sidecar upload failed"
+                );
+                failures.push(SidecarFailure {
+                    sidecar: label,
+                    reason: e.to_string(),
+                });
+            }
+        }
+    }
+    failures
+}
 
-    Ok(Outcome::Uploaded { build_id })
+/// Whether EVERY supplied sidecar has a per-sidecar endpoint to fall back to (a partial
+/// fallback would swallow the bundle error while still losing a sidecar).
+fn has_fallback(params: &Params<'_>, endpoints: &SidecarEndpoints) -> bool {
+    (params.deps.is_none() || !endpoints.dependencies.is_empty())
+        && (params.timings.is_none() || !endpoints.timings.is_empty())
+}
+
+/// Gzip `source` and PUT it to a legacy per-sidecar presigned endpoint (the
+/// worker's `dependencies`/`timings` handlers expect a gzipped JSON blob,
+/// `Content-Type: application/octet-stream`).
+async fn put_legacy_sidecar(
+    client: &reqwest::Client,
+    policy: RetryPolicy,
+    label: &str,
+    source: &Path,
+    endpoint: &str,
+) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let gz_path = tmp.path().join(format!("{label}.json.gz"));
+    let (src, dst) = (source.to_path_buf(), gz_path.clone());
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let mut input = std::fs::File::open(src)?;
+        let mut enc = flate2::write::GzEncoder::new(
+            std::fs::File::create(dst)?,
+            flate2::Compression::default(),
+        );
+        std::io::copy(&mut input, &mut enc)?;
+        enc.finish()?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| match e.try_into_panic() {
+        // Re-raise so `main` classifies the panic by phase (a request already went out).
+        Ok(payload) => std::panic::resume_unwind(payload),
+        Err(e) => Error::UploadTransport(format!("gzip {label} sidecar: {e}")),
+    })??;
+    let what = format!("{label} sidecar PUT");
+    let resp = http::put_file(
+        client,
+        policy,
+        &what,
+        endpoint,
+        &gz_path,
+        Some("application/octet-stream"),
+    )
+    .await?;
+    if !resp.status().is_success() {
+        let s = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(Error::UploadServer {
+            status: s,
+            message: http::truncate_for_log(&text, 512),
+        });
+    }
+    Ok(())
 }
 
 /// Build the registration metadata body: the producer's JSON plus the
-/// `request_*_upload` flags the CLI owns (it is uploading an artefact, and a
-/// build-info bundle when sidecars are present). Shared by both transports.
+/// `request_*_upload` flags the CLI owns (whether it is uploading an artefact;
+/// and, per sidecar present, the build-info bundle plus the per-sidecar
+/// dependencies/timings uploads). Shared by both transports.
 async fn build_metadata(params: &Params<'_>, want_build_info: bool) -> Result<Map<String, Value>> {
     let raw = tokio::fs::read(params.payload_json).await?;
     let mut body: Map<String, Value> = serde_json::from_slice(&raw).map_err(|e| {
@@ -271,6 +467,16 @@ async fn build_metadata(params: &Params<'_>, want_build_info: bool) -> Result<Ma
     );
     if want_build_info {
         body.insert("request_build_info_upload".into(), Value::Bool(true));
+        // Also ask for the per-sidecar endpoints, exactly as the Android producer
+        // does: the server's global bundle kill switch may refuse the bundle, in
+        // which case these are the only way the sidecars can land. With the bundle
+        // on, the worker's bundle job flips the per-component statuses itself.
+        if params.deps.is_some() {
+            body.insert("request_dependencies_upload".into(), Value::Bool(true));
+        }
+        if params.timings.is_some() {
+            body.insert("request_timings_upload".into(), Value::Bool(true));
+        }
     }
     Ok(body)
 }
@@ -335,6 +541,8 @@ async fn register_single(
         build_id: str_field("build_id"),
         artifact_endpoint: str_field("endpoint"),
         build_info_endpoint: str_field("build_info_upload_endpoint"),
+        dependencies_endpoint: str_field("dependencies_upload_endpoint"),
+        timings_endpoint: str_field("timings_upload_endpoint"),
     };
     if !reg.artifact_endpoint.is_empty() || !reg.build_id.is_empty() {
         return Ok(reg);
@@ -454,7 +662,8 @@ mod tests {
         assert_eq!(
             outcome,
             Outcome::Uploaded {
-                build_id: "b1".into()
+                build_id: "b1".into(),
+                sidecar_failures: vec![]
             }
         );
 
@@ -585,7 +794,8 @@ mod tests {
         assert_eq!(
             outcome,
             Outcome::Uploaded {
-                build_id: "b2".into()
+                build_id: "b2".into(),
+                sidecar_failures: vec![]
             }
         );
 
@@ -653,7 +863,8 @@ mod tests {
         assert_eq!(
             outcome,
             Outcome::Uploaded {
-                build_id: "b9".into()
+                build_id: "b9".into(),
+                sidecar_failures: vec![]
             }
         );
 
@@ -694,7 +905,8 @@ mod tests {
         assert_eq!(
             outcome,
             Outcome::Uploaded {
-                build_id: "b10".into()
+                build_id: "b10".into(),
+                sidecar_failures: vec![]
             }
         );
         // Exactly one request — the registration POST. No PUTs at all.
@@ -734,5 +946,504 @@ mod tests {
         let params = base_params("http://127.0.0.1:1", &payload, &missing);
         let err = run(params, RetryPolicy::none()).await.unwrap_err();
         assert!(matches!(err, Error::InputNotFound(_)), "got: {err:?}");
+    }
+
+    // --- bundle kill switch off: per-sidecar endpoints ---------------------
+
+    /// The failed sidecars (name, status-code-in-reason) of a registered build.
+    fn failures(o: Outcome) -> Vec<(&'static str, String)> {
+        match o {
+            Outcome::Uploaded {
+                sidecar_failures, ..
+            } => sidecar_failures
+                .into_iter()
+                .map(|f| (f.sidecar, f.reason))
+                .collect(),
+            Outcome::DryRun => panic!("not a dry run"),
+        }
+    }
+
+    fn gunzip(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(bytes)
+            .read_to_end(&mut out)
+            .unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn bundle_off_puts_gzipped_per_sidecar_endpoints() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let artifact = write(tmp.path(), "app.aab", b"PK\x03\x04 aab");
+        let deps = write(tmp.path(), "deps.json", br#"{"deps":["a"]}"#);
+        let timings = write(tmp.path(), "t.json", br#"{"total_ms":5}"#);
+        let payload = write(tmp.path(), "p.json", br#"{"uuid":"abc"}"#);
+
+        // Kill switch off: no build_info_upload_endpoint, per-sidecar ones instead.
+        // The CLI must have asked for them.
+        Mock::given(method("POST"))
+            .and(path("/v2/apps/TKN/builds"))
+            .and(body_partial_json(serde_json::json!({
+                "request_build_info_upload": true,
+                "request_dependencies_upload": true,
+                "request_timings_upload": true
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {
+                    "build_id": "b3",
+                    "endpoint": format!("{}/art", server.uri()),
+                    "dependencies_upload_endpoint": format!("{}/deps", server.uri()),
+                    "timings_upload_endpoint": format!("{}/timings", server.uri())
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        for p in ["/art", "/deps", "/timings"] {
+            Mock::given(method("PUT"))
+                .and(path(p))
+                .and(header("content-type", "application/octet-stream"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let uri = server.uri();
+        let mut params = base_params(&uri, &payload, &artifact);
+        params.deps = Some(&deps);
+        params.timings = Some(&timings);
+        let outcome = run(params, RetryPolicy::fast(3)).await.unwrap();
+        assert_eq!(
+            outcome,
+            Outcome::Uploaded {
+                build_id: "b3".into(),
+                sidecar_failures: vec![]
+            }
+        );
+
+        let received = server.received_requests().await.unwrap();
+        let body = |p: &str| gunzip(&received.iter().find(|r| r.url.path() == p).unwrap().body);
+        assert_eq!(body("/deps"), br#"{"deps":["a"]}"#);
+        assert_eq!(body("/timings"), br#"{"total_ms":5}"#);
+    }
+
+    #[tokio::test]
+    async fn only_requested_sidecar_flags_are_sent() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = write(tmp.path(), "deps.json", b"{}");
+        let payload = write(tmp.path(), "p.json", br#"{"uuid":"abc"}"#);
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": {"build_id": "b"}})),
+            )
+            .mount(&server)
+            .await;
+        let uri = server.uri();
+        let mut params = base_params(&uri, &payload, Path::new(""));
+        params.request_artifact_upload = false;
+        params.deps = Some(&deps);
+        run(params, RetryPolicy::none()).await.unwrap();
+        let received = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert_eq!(body["request_build_info_upload"], true);
+        assert_eq!(body["request_dependencies_upload"], true);
+        assert!(body.get("request_timings_upload").is_none());
+    }
+
+    #[tokio::test]
+    async fn bundle_off_and_no_sidecar_endpoint_warns_but_still_succeeds() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = write(tmp.path(), "deps.json", b"{}");
+        let timings = write(tmp.path(), "t.json", b"{}");
+        let payload = write(tmp.path(), "p.json", br#"{"uuid":"abc"}"#);
+        // Server offers only the deps endpoint: timings has nowhere to go.
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {
+                    "build_id": "b4",
+                    "dependencies_upload_endpoint": format!("{}/deps", server.uri())
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/deps"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let uri = server.uri();
+        let mut params = base_params(&uri, &payload, Path::new(""));
+        params.request_artifact_upload = false;
+        params.deps = Some(&deps);
+        params.timings = Some(&timings);
+        let outcome = run(params, RetryPolicy::none()).await.unwrap();
+        assert_eq!(
+            outcome,
+            Outcome::Uploaded {
+                build_id: "b4".into(),
+                sidecar_failures: vec![SidecarFailure {
+                    sidecar: "timings",
+                    reason: "the server offered no upload endpoint for it".into()
+                }]
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_sidecars_reports_skipped_when_server_offers_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = write(tmp.path(), "deps.json", b"{}");
+        let timings = write(tmp.path(), "t.json", b"{}");
+        let payload = write(tmp.path(), "p.json", b"{}");
+        let mut params = base_params("http://127.0.0.1:1", &payload, Path::new(""));
+        params.deps = Some(&deps);
+        params.timings = Some(&timings);
+        let client = http::build_client().unwrap();
+        let skipped = upload_sidecars(
+            &client,
+            RetryPolicy::none(),
+            &params,
+            "b5",
+            &SidecarEndpoints::default(),
+        )
+        .await;
+        assert_eq!(
+            skipped.iter().map(|f| f.sidecar).collect::<Vec<_>>(),
+            vec!["dependencies", "timings"]
+        );
+
+        // Only the sidecars the user supplied are reported.
+        params.timings = None;
+        let skipped = upload_sidecars(
+            &client,
+            RetryPolicy::none(),
+            &params,
+            "b5",
+            &SidecarEndpoints::default(),
+        )
+        .await;
+        assert_eq!(
+            skipped.iter().map(|f| f.sidecar).collect::<Vec<_>>(),
+            vec!["dependencies"]
+        );
+    }
+
+    #[tokio::test]
+    async fn sidecar_put_failure_is_reported_not_fatal() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = write(tmp.path(), "deps.json", b"{}");
+        let payload = write(tmp.path(), "p.json", br#"{"uuid":"abc"}"#);
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {
+                    "build_id": "b6",
+                    "dependencies_upload_endpoint": format!("{}/deps", server.uri())
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/deps"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("SignatureDoesNotMatch"))
+            .mount(&server)
+            .await;
+        let uri = server.uri();
+        let mut params = base_params(&uri, &payload, Path::new(""));
+        params.request_artifact_upload = false;
+        params.deps = Some(&deps);
+        let f = failures(run(params, RetryPolicy::none()).await.unwrap());
+        assert_eq!(
+            f.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            vec!["dependencies"]
+        );
+        assert!(f.iter().all(|(_, r)| r.contains("403")), "{f:?}");
+    }
+
+    #[tokio::test]
+    async fn bundle_on_wins_and_no_sidecar_put_happens() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = write(tmp.path(), "deps.json", b"{}");
+        let payload = write(tmp.path(), "p.json", br#"{"uuid":"abc"}"#);
+        let u = server.uri();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {
+                    "build_id": "b7",
+                    "build_info_upload_endpoint": format!("{u}/bundle"),
+                    "dependencies_upload_endpoint": format!("{u}/deps")
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/bundle"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/deps"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let mut params = base_params(&u, &payload, Path::new(""));
+        params.request_artifact_upload = false;
+        params.deps = Some(&deps);
+        let out = run(params, RetryPolicy::none()).await.unwrap();
+        assert_eq!(
+            out,
+            Outcome::Uploaded {
+                build_id: "b7".into(),
+                sidecar_failures: vec![]
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_bundle_falls_back_to_per_sidecar_endpoints() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = write(tmp.path(), "deps.json", b"{}");
+        let payload = write(tmp.path(), "p.json", br#"{"uuid":"abc"}"#);
+        let u = server.uri();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {
+                    "build_id": "b8",
+                    "build_info_upload_endpoint": format!("{u}/bundle"),
+                    "dependencies_upload_endpoint": format!("{u}/deps")
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/bundle"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/deps"))
+            .and(header("content-type", "application/octet-stream"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut params = base_params(&u, &payload, Path::new(""));
+        params.request_artifact_upload = false;
+        params.deps = Some(&deps);
+        let out = run(params, RetryPolicy::none()).await.unwrap();
+        assert_eq!(
+            out,
+            Outcome::Uploaded {
+                build_id: "b8".into(),
+                sidecar_failures: vec![]
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_bundle_without_fallback_is_reported_not_fatal() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = write(tmp.path(), "deps.json", b"{}");
+        let payload = write(tmp.path(), "p.json", br#"{"uuid":"abc"}"#);
+        let u = server.uri();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {"build_id": "b9", "build_info_upload_endpoint": format!("{u}/bundle")}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/bundle"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let mut params = base_params(&u, &payload, Path::new(""));
+        params.request_artifact_upload = false;
+        params.deps = Some(&deps);
+        let f = failures(run(params, RetryPolicy::none()).await.unwrap());
+        assert_eq!(
+            f.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            vec!["dependencies"]
+        );
+        assert!(f.iter().all(|(_, r)| r.contains("500")), "{f:?}");
+    }
+
+    #[tokio::test]
+    async fn partial_fallback_reports_the_bundle_failure() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = write(tmp.path(), "deps.json", b"{}");
+        let timings = write(tmp.path(), "t.json", b"{}");
+        let payload = write(tmp.path(), "p.json", br#"{"uuid":"abc"}"#);
+        let u = server.uri();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {
+                    "build_id": "b11",
+                    "build_info_upload_endpoint": format!("{u}/bundle"),
+                    "dependencies_upload_endpoint": format!("{u}/deps")
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/bundle"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let mut params = base_params(&u, &payload, Path::new(""));
+        params.request_artifact_upload = false;
+        params.deps = Some(&deps);
+        params.timings = Some(&timings);
+        // timings has no fallback endpoint -> no fallback; both sidecars reported failed.
+        let f = failures(run(params, RetryPolicy::none()).await.unwrap());
+        assert_eq!(
+            f.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            vec!["dependencies", "timings"]
+        );
+        assert!(f.iter().all(|(_, r)| r.contains("500")), "{f:?}");
+    }
+
+    #[tokio::test]
+    async fn chunked_bundle_off_maps_each_sidecar_to_its_endpoint() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let artifact = write(tmp.path(), "app.aab", b"PK\x03\x04 aab");
+        let deps = write(tmp.path(), "deps.json", b"DEPS");
+        let timings = write(tmp.path(), "t.json", b"TIMINGS");
+        let payload = write(tmp.path(), "p.json", br#"{"uuid":"abc"}"#);
+        let u = server.uri();
+        Mock::given(method("GET"))
+            .and(path("/v2/apps/TKN/builds/chunk-options"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": { "chunk_size": 1048576, "max_chunks": 100 }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/apps/TKN/builds/chunks/check"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true, "result": { "missing": [], "upload_urls": {} }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/apps/TKN/builds/chunked"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {
+                    "build_id": "b12",
+                    "dependencies_upload_endpoint": format!("{u}/deps"),
+                    "timings_upload_endpoint": format!("{u}/timings")
+                }
+            })))
+            .mount(&server)
+            .await;
+        for p in ["/deps", "/timings"] {
+            Mock::given(method("PUT"))
+                .and(path(p))
+                .and(header("content-type", "application/octet-stream"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let mut params = base_params(&u, &payload, &artifact);
+        params.chunked = true;
+        params.deps = Some(&deps);
+        params.timings = Some(&timings);
+        run(params, RetryPolicy::none()).await.unwrap();
+        let received = server.received_requests().await.unwrap();
+        let body = |p: &str| gunzip(&received.iter().find(|r| r.url.path() == p).unwrap().body);
+        assert_eq!(body("/deps"), b"DEPS");
+        assert_eq!(body("/timings"), b"TIMINGS");
+    }
+
+    #[tokio::test]
+    async fn one_failed_sidecar_does_not_stop_the_other() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = write(tmp.path(), "deps.json", b"{}");
+        let timings = write(tmp.path(), "t.json", b"{}");
+        let payload = write(tmp.path(), "p.json", br#"{"uuid":"abc"}"#);
+        let u = server.uri();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {
+                    "build_id": "b10",
+                    "dependencies_upload_endpoint": format!("{u}/deps"),
+                    "timings_upload_endpoint": format!("{u}/timings")
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/deps"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/timings"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut params = base_params(&u, &payload, Path::new(""));
+        params.request_artifact_upload = false;
+        params.deps = Some(&deps);
+        params.timings = Some(&timings);
+        let f = failures(run(params, RetryPolicy::none()).await.unwrap());
+        assert_eq!(
+            f.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            vec!["dependencies"]
+        );
+        assert!(f.iter().all(|(_, r)| r.contains("403")), "{f:?}");
+    }
+
+    #[tokio::test]
+    async fn no_sidecars_sends_no_sidecar_flags() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let payload = write(tmp.path(), "p.json", br#"{"uuid":"abc"}"#);
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": {"build_id": "b"}})),
+            )
+            .mount(&server)
+            .await;
+        let u = server.uri();
+        let mut params = base_params(&u, &payload, Path::new(""));
+        params.request_artifact_upload = false;
+        run(params, RetryPolicy::none()).await.unwrap();
+        let received = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+        for k in [
+            "request_build_info_upload",
+            "request_dependencies_upload",
+            "request_timings_upload",
+        ] {
+            assert!(body.get(k).is_none(), "{k}");
+        }
     }
 }

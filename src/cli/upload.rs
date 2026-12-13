@@ -69,13 +69,17 @@ pub enum UploadCommand {
     /// to /v2/apps/<token>/builds, then upload the normalized upload ZIP
     /// (artefact STORED + optional zstd mapping) — single-PUT, or via the
     /// chunked protocol with --chunked (for large artefacts). When
-    /// --deps/--timings are given AND the org's build-info flag signs the
-    /// endpoint, the build-info bundle ships from the same registration (no
-    /// second POST).
+    /// --deps/--timings are given, they ship from the same registration (no
+    /// second POST): in the build-info bundle when the server offers it,
+    /// otherwise as gzipped per-sidecar uploads (also if the bundle upload
+    /// fails, provided the server signed an endpoint for every sidecar). A
+    /// sidecar that still does not upload is reported with a warning but never
+    /// fails a registered build (the build id is printed, the exit code is 0).
     Build {
         /// Registration metadata JSON — the POST body for
         /// `/v2/apps/<token>/builds`. The CLI injects `request_artifact_upload`
-        /// (and `request_build_info_upload` when sidecars are present).
+        /// (and `request_build_info_upload` plus `request_dependencies_upload` /
+        /// `request_timings_upload` for the sidecars that are present).
         #[arg(long)]
         payload_json: PathBuf,
 
@@ -93,11 +97,13 @@ pub enum UploadCommand {
         #[arg(long)]
         mapping: Option<PathBuf>,
 
-        /// Optional dependencies.json sidecar (build-info bundle component).
+        /// Optional dependencies.json sidecar (build-info bundle component, or a
+        /// per-sidecar upload when the server does not offer the bundle).
         #[arg(long)]
         deps: Option<PathBuf>,
 
-        /// Optional timings.json sidecar (build-info bundle component).
+        /// Optional timings.json sidecar (build-info bundle component, or a
+        /// per-sidecar upload when the server does not offer the bundle).
         #[arg(long)]
         timings: Option<PathBuf>,
 
@@ -283,7 +289,7 @@ pub async fn dispatch(
                 dry_run,
                 out: out.as_deref(),
             };
-            if let build::Outcome::Uploaded { build_id } =
+            if let build::Outcome::Uploaded { build_id, .. } =
                 build::run(params, RetryPolicy::default()).await?
             {
                 // stdout carries the build id so the producer can correlate.

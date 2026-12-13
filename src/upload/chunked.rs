@@ -38,6 +38,10 @@ const HASH_BUF_BYTES: usize = 64 * 1024;
 pub struct ChunkedOutcome {
     pub build_id: String,
     pub build_info_endpoint: String,
+    /// Legacy per-sidecar endpoints (signed when `request_dependencies_upload` /
+    /// `request_timings_upload` were sent). Empty when not signed.
+    pub dependencies_endpoint: String,
+    pub timings_endpoint: String,
 }
 
 struct ChunkOptions {
@@ -368,13 +372,18 @@ async fn submit_chunked(
             message: "/builds/chunked returned 2xx without build_id".into(),
         });
     }
-    Ok(ChunkedOutcome {
-        build_id,
-        build_info_endpoint: result
-            .get("build_info_upload_endpoint")
+    let str_field = |k: &str| {
+        result
+            .get(k)
             .and_then(Value::as_str)
             .unwrap_or_default()
-            .to_string(),
+            .to_string()
+    };
+    Ok(ChunkedOutcome {
+        build_id,
+        build_info_endpoint: str_field("build_info_upload_endpoint"),
+        dependencies_endpoint: str_field("dependencies_upload_endpoint"),
+        timings_endpoint: str_field("timings_upload_endpoint"),
     })
 }
 
@@ -492,7 +501,11 @@ mod tests {
                 "uuid": "u1", "chunks": hashes
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "ok": true, "result": { "build_id": "b1", "build_info_upload_endpoint": "" }
+                "ok": true, "result": {
+                    "build_id": "b1", "build_info_upload_endpoint": "",
+                    "dependencies_upload_endpoint": "https://x/deps",
+                    "timings_upload_endpoint": "https://x/timings"
+                }
             })))
             .expect(1)
             .mount(&server)
@@ -513,6 +526,9 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out.build_id, "b1");
+        assert_eq!(out.build_info_endpoint, "");
+        assert_eq!(out.dependencies_endpoint, "https://x/deps");
+        assert_eq!(out.timings_endpoint, "https://x/timings");
     }
 
     #[tokio::test]

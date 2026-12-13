@@ -352,13 +352,18 @@ bugsee-cli upload build --payload-json <path> \
 On success stdout carries the registered build id, so the producer can correlate.
 
 `--payload-json` is the registration body, written by the producer (the Gradle plugin, the Xcode
-post-action, a bundler plugin) and passed through verbatim apart from two fields the CLI injects:
-`request_artifact_upload`, and `request_build_info_upload` when a sidecar is present.
+post-action, a bundler plugin) and passed through verbatim apart from the fields the CLI injects:
+`request_artifact_upload`, and, for the sidecars present, `request_build_info_upload` plus
+`request_dependencies_upload` / `request_timings_upload`. The server decides the transport: the
+build-info bundle when it offers one (a server-side kill switch can turn it off), otherwise gzipped
+per-sidecar uploads, which are also the fallback if the bundle upload fails. A sidecar that still
+cannot be uploaded is reported with a warning but never fails a registered build: the build id is
+still printed and the exit code stays 0.
 
 **Without `--artifact` the build is registered and nothing is packed or sent.** That is the normal
 case wherever size analysis is not enabled — and the only case a web build can express, having no
-single artefact to ship. `--deps`/`--timings` still travel, because the build-info bundle is a
-separate upload from the artefact. The flags that only describe how artefact bytes move (`--mapping`,
+single artefact to ship. `--deps`/`--timings` still travel, because they are uploaded separately
+from the artefact. The flags that only describe how artefact bytes move (`--mapping`,
 `--chunked`, `--out`) are rejected with exit 20 rather than ignored: dropping a `--mapping` silently
 would cost symbolication.
 
