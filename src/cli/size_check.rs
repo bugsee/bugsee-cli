@@ -20,15 +20,17 @@
 
 use std::collections::HashMap;
 
+use serde::Serialize;
 use serde_json::Value;
 
+use crate::error::Error;
 use crate::upload::build_info::builds_url;
-use crate::upload::http;
+use crate::upload::http::{self, RetryPolicy};
 
 /// Configured growth thresholds. Each gate is independently optional; a `0` /
 /// unset / malformed value disables that gate (mirrors the agent + the Android
 /// plugin). All-`None` means "no active gate" → skip.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
 pub struct Thresholds {
     pub warning_pct: Option<f64>,
     pub fail_pct: Option<f64>,
@@ -37,7 +39,7 @@ pub struct Thresholds {
 }
 
 impl Thresholds {
-    fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.warning_pct.is_none()
             && self.fail_pct.is_none()
             && self.warning_bytes.is_none()
@@ -47,7 +49,7 @@ impl Thresholds {
 
 /// The previous build's size baseline for this `(app, package_id, format,
 /// configuration)`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Baseline {
     pub artifact_size: u64,
     pub version: Option<String>,
@@ -67,6 +69,18 @@ pub enum Verdict {
     Pass,
     Warn,
     Fail,
+}
+
+/// The full outcome of one evaluation: the verdict, the formatted log line and
+/// the numbers behind it (what `build size-check --json` reports).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Assessment {
+    pub verdict: Verdict,
+    pub line: String,
+    /// The gate that fired (`fail threshold 10%`), `None` for a pass.
+    pub triggered_by: Option<String>,
+    pub delta_bytes: i64,
+    pub delta_pct: f64,
 }
 
 fn env_truthy(env: &HashMap<String, String>, key: &str) -> bool {
@@ -238,6 +252,12 @@ impl Prepared {
     /// `Error::SizeCheckFailed`, and `main` prepends `error: `). Port of
     /// `run_size_check`'s formatting.
     pub fn decide(&self, local_size: u64) -> (Verdict, String) {
+        let a = self.assess(local_size);
+        (a.verdict, a.line)
+    }
+
+    /// [`Self::decide`] plus the numbers behind the verdict.
+    pub fn assess(&self, local_size: u64) -> Assessment {
         let (verdict, triggered_by, delta_bytes, delta_pct) =
             evaluate(local_size, self.baseline.artifact_size, &self.thresholds);
 
@@ -271,88 +291,199 @@ impl Prepared {
             baseline_label,
         );
 
-        match verdict {
-            Verdict::Pass => (Verdict::Pass, summary),
-            Verdict::Warn => (
-                Verdict::Warn,
-                format!(
-                    "warning: {summary} — exceeds {}",
-                    triggered_by.unwrap_or_default()
-                ),
+        let line = match verdict {
+            Verdict::Pass => summary,
+            Verdict::Warn => format!(
+                "warning: {summary} — exceeds {}",
+                triggered_by.as_deref().unwrap_or_default()
             ),
-            Verdict::Fail => (
-                Verdict::Fail,
-                format!("{summary} — exceeds {}", triggered_by.unwrap_or_default()),
+            Verdict::Fail => format!(
+                "{summary} — exceeds {}",
+                triggered_by.as_deref().unwrap_or_default()
             ),
+        };
+        Assessment {
+            verdict,
+            line,
+            triggered_by,
+            delta_bytes,
+            delta_pct,
         }
     }
 }
 
-/// GET the baseline for this `(package_id, format=ipa, build_configuration)`.
-/// Returns `None` for every non-success outcome (no baseline yet, network /
-/// auth / 4xx / 5xx, malformed payload, legacy build with no captured size) —
-/// the caller treats `None` as skip and never fails the build on infra trouble.
-/// Port of `_fetch_baseline`.
+impl Prepared {
+    /// Build a prepared check from resolved parts (the `build size-check`
+    /// subcommand resolves its own thresholds and baseline).
+    pub fn new(thresholds: Thresholds, baseline: Baseline) -> Self {
+        Self {
+            thresholds,
+            baseline,
+        }
+    }
+}
+
+/// What to ask `GET /v2/apps/<token>/builds/baseline` for.
+#[derive(Debug, Clone, Copy)]
+pub struct BaselineQuery<'a> {
+    pub package_id: &'a str,
+    /// The artefact format the baseline was measured in (`ipa`, `apk`, `aab`,
+    /// `js`, ...). The size-check only ever compares like with like.
+    pub format: &'a str,
+    /// Empty = not sent (the server then ignores the configuration).
+    pub build_configuration: &'a str,
+    /// A build uuid the server must never return as the baseline. Sent ONLY
+    /// when given (appserver `exclude_uuid`): a re-run of a build that already
+    /// registered under this uuid must not compare with itself.
+    pub exclude_uuid: Option<&'a str>,
+}
+
+/// The outcome of one baseline lookup.
+#[derive(Debug)]
+pub enum Lookup {
+    /// The server answered. `build` is the baseline build object, or `None` for
+    /// `{ build: null }` (no eligible baseline yet).
+    Response { build: Option<Value> },
+    /// The server could not be asked or did not give a usable answer (transport
+    /// failure after retries, non-2xx, malformed payload). Carries the typed
+    /// error so a caller that opted into strictness can fail with the right
+    /// exit code.
+    Unavailable(Error),
+}
+
+impl Baseline {
+    /// Read the size baseline out of a server build object. `None` when it has
+    /// no positive `artifact_size`: a legacy build without one is not compared
+    /// (a different methodology).
+    pub fn from_build(build: &Value) -> Option<Baseline> {
+        // `as_f64()` on a JSON number is always finite, so `<= 0.0` is exhaustive.
+        let artifact_size = build.get("artifact_size").and_then(Value::as_f64)?;
+        // Positive whole number that fits an i64 (the delta math is signed): a
+        // fractional or absurd server value is "no usable baseline", not a gate.
+        if artifact_size < 1.0 || artifact_size.fract() != 0.0 || artifact_size >= i64::MAX as f64 {
+            return None;
+        }
+        let str_field = |k: &str| {
+            build
+                .get(k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        Some(Baseline {
+            artifact_size: artifact_size as u64,
+            version: str_field("version"),
+            build: str_field("build"),
+        })
+    }
+}
+
+/// GET the baseline through the shared HTTP client: proxy env vars, retry of
+/// 408/429/5xx and transport errors. Never panics and never fails the process;
+/// every problem is a [`Lookup::Unavailable`] the caller decides about.
+pub async fn lookup_baseline(
+    endpoint: &str,
+    app_token: &str,
+    q: &BaselineQuery<'_>,
+    policy: RetryPolicy,
+) -> Lookup {
+    let url = format!("{}/baseline", builds_url(endpoint, app_token));
+    let mut query: Vec<(&str, &str)> = vec![("package_id", q.package_id), ("format", q.format)];
+    if !q.build_configuration.is_empty() {
+        query.push(("build_configuration", q.build_configuration));
+    }
+    if let Some(uuid) = q.exclude_uuid {
+        query.push(("exclude_uuid", uuid));
+    }
+
+    let client = match http::build_client() {
+        Ok(c) => c,
+        Err(e) => return Lookup::Unavailable(e),
+    };
+    let resp = match http::send_with_retry(policy, "size-check baseline lookup", true, || {
+        client.get(&url).query(&query)
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return Lookup::Unavailable(e),
+    };
+    let status = resp.status();
+    let text = match resp.text().await {
+        Ok(t) => t,
+        Err(e) => {
+            return Lookup::Unavailable(Error::UploadTransport(format!("{}", e.without_url())))
+        }
+    };
+    let parsed: Option<Value> = serde_json::from_str(&text).ok();
+    // Tolerate the `{ ok, result: {...} }` envelope and the flat shape.
+    let result = parsed
+        .as_ref()
+        .map(|p| p.get("result").filter(|r| r.is_object()).unwrap_or(p));
+
+    // The real appserver reports errors as HTTP 200 with the error at the TOP
+    // LEVEL (`{ ok: false, error: { type } }`, no `result`), so look for it
+    // whatever the status, in both the top-level and the enveloped position.
+    let error_type = parsed
+        .as_ref()
+        // `"error": null` is "no error" (as `Option` elsewhere), and must not
+        // mask a real error in the other position, so filter each separately.
+        .and_then(|p| p.get("error").filter(|e| !e.is_null()))
+        .or_else(|| result.and_then(|r| r.get("error").filter(|e| !e.is_null())))
+        .map(|e| e.get("type").and_then(Value::as_str).unwrap_or("unknown"));
+    if !status.is_success() || error_type.is_some() {
+        let kind = error_type;
+        return Lookup::Unavailable(if kind == Some("ApplicationNotFoundError") {
+            Error::AppTokenRejected
+        } else {
+            Error::UploadServer {
+                status: status.as_u16(),
+                message: format!(
+                    "baseline lookup failed — body preview: {}",
+                    http::truncate_for_log(&text, 200)
+                ),
+            }
+        });
+    }
+    match result.and_then(|r| r.get("build")) {
+        Some(b) if b.is_object() => Lookup::Response {
+            build: Some(b.clone()),
+        },
+        // `{ build: null }` — no eligible baseline yet (first build).
+        Some(Value::Null) => Lookup::Response { build: None },
+        _ => Lookup::Unavailable(Error::UploadServer {
+            status: status.as_u16(),
+            message: format!(
+                "baseline response had no `build` field — body preview: {}",
+                http::truncate_for_log(&text, 200)
+            ),
+        }),
+    }
+}
+
+/// Post-action wrapper: `Some` only for a usable baseline; every other outcome
+/// is `None` (skip) — the build never fails on infra trouble.
 async fn fetch_baseline(
     endpoint: &str,
     app_token: &str,
     package_id: &str,
     build_configuration: &str,
+    policy: RetryPolicy,
 ) -> Option<Baseline> {
-    let url = format!("{}/baseline", builds_url(endpoint, app_token));
-    let mut query: Vec<(&str, &str)> = vec![("package_id", package_id), ("format", "ipa")];
-    if !build_configuration.is_empty() {
-        query.push(("build_configuration", build_configuration));
-    }
-
-    let client = http::build_client().ok()?;
-    http::mark_request_sent();
-    let resp = match client.get(&url).query(&query).send().await {
-        Ok(r) => r,
-        Err(e) => {
+    let q = BaselineQuery {
+        package_id,
+        format: "ipa",
+        build_configuration,
+        exclude_uuid: None,
+    };
+    match lookup_baseline(endpoint, app_token, &q, policy).await {
+        Lookup::Response { build: Some(b) } => Baseline::from_build(&b),
+        Lookup::Response { build: None } => None,
+        Lookup::Unavailable(e) => {
             tracing::info!(error = %e, "Bugsee: size-check baseline lookup failed; skipping check");
-            return None;
+            None
         }
-    };
-    if !resp.status().is_success() {
-        tracing::info!(
-            status = resp.status().as_u16(),
-            "Bugsee: size-check baseline lookup non-2xx; skipping check"
-        );
-        return None;
     }
-    let text = resp.text().await.ok()?;
-    let parsed: Value = serde_json::from_str(&text).ok()?;
-
-    // Tolerate the `{ ok, result: {...} }` envelope and the flat shape.
-    let result = parsed
-        .get("result")
-        .filter(|r| r.is_object())
-        .unwrap_or(&parsed);
-    let build = result.get("build")?;
-    if !build.is_object() {
-        // `{ build: null }` — no eligible baseline yet (first build).
-        return None;
-    }
-    // `artifact_size` must be a positive number; a legacy build without one is
-    // treated as no baseline (don't compare against a different methodology).
-    // `as_f64()` on a JSON number is always finite, so `<= 0.0` is exhaustive.
-    let artifact_size = build.get("artifact_size").and_then(Value::as_f64)?;
-    if artifact_size <= 0.0 {
-        return None;
-    }
-    let str_field = |k: &str| {
-        build
-            .get(k)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    };
-    Some(Baseline {
-        artifact_size: artifact_size as u64,
-        version: str_field("version"),
-        build: str_field("build"),
-    })
 }
 
 /// Resolve the size-check config and fetch the baseline. Returns `Some(Prepared)`
@@ -365,6 +496,35 @@ pub async fn prepare(
     app_token: &str,
     package_id: Option<&str>,
     build_configuration: &str,
+) -> Option<Prepared> {
+    prepare_with(
+        env,
+        endpoint,
+        app_token,
+        package_id,
+        build_configuration,
+        advisory_policy(),
+    )
+    .await
+}
+
+/// Two attempts, not the default four: an advisory check must not stall a
+/// build for minutes on a hung or black-holed host (each attempt can take up
+/// to the 120 s request timeout). Shared by `xcode post-action` and `build`.
+pub fn advisory_policy() -> RetryPolicy {
+    RetryPolicy {
+        max_attempts: 2,
+        ..RetryPolicy::default()
+    }
+}
+
+async fn prepare_with(
+    env: &HashMap<String, String>,
+    endpoint: &str,
+    app_token: &str,
+    package_id: Option<&str>,
+    build_configuration: &str,
+    policy: RetryPolicy,
 ) -> Option<Prepared> {
     if !env_truthy(env, "BUGSEE_SIZE_CHECK_ENABLED") {
         return None;
@@ -381,14 +541,14 @@ pub async fn prepare(
             return None;
         }
     };
-    let baseline = match fetch_baseline(endpoint, app_token, package_id, build_configuration).await
-    {
-        Some(b) => b,
-        None => {
-            tracing::info!("Bugsee: size-check skipped — no baseline available");
-            return None;
-        }
-    };
+    let baseline =
+        match fetch_baseline(endpoint, app_token, package_id, build_configuration, policy).await {
+            Some(b) => b,
+            None => {
+                tracing::info!("Bugsee: size-check skipped — no baseline available");
+                return None;
+            }
+        };
     Some(Prepared {
         thresholds,
         baseline,
@@ -698,6 +858,109 @@ mod tests {
         assert!(line.contains("(-10%, -"), "line: {line}");
     }
 
+    #[test]
+    fn advisory_check_retries_twice_not_the_default_four() {
+        assert_eq!(advisory_policy().max_attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn prepare_makes_exactly_two_attempts_against_a_failing_server() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/apps/TKN/builds/baseline"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let env = env_of(&[
+            ("BUGSEE_SIZE_CHECK_ENABLED", "1"),
+            ("BUGSEE_SIZE_CHECK_FAIL_PCT", "10"),
+        ]);
+        let p = prepare(&env, &server.uri(), "TKN", Some("com.x"), "Release").await;
+        assert!(p.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_null_error_key_on_a_success_is_not_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/apps/TKN/builds/baseline"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true, "error": null,
+                "result": { "build": { "artifact_size": 1000 } }
+            })))
+            .mount(&server)
+            .await;
+        let q = BaselineQuery {
+            package_id: "p",
+            format: "js",
+            build_configuration: "",
+            exclude_uuid: None,
+        };
+        let l = lookup_baseline(&server.uri(), "TKN", &q, RetryPolicy::none()).await;
+        assert!(matches!(l, Lookup::Response { build: Some(_) }), "{l:?}");
+    }
+
+    #[tokio::test]
+    async fn a_null_top_level_error_does_not_mask_a_nested_one() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/apps/TKN/builds/baseline"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": false, "error": null,
+                "result": { "error": { "type": "ApplicationNotFoundError" } }
+            })))
+            .mount(&server)
+            .await;
+        let q = BaselineQuery {
+            package_id: "p",
+            format: "js",
+            build_configuration: "",
+            exclude_uuid: None,
+        };
+        let l = lookup_baseline(&server.uri(), "TKN", &q, RetryPolicy::none()).await;
+        assert!(
+            matches!(l, Lookup::Unavailable(Error::AppTokenRejected)),
+            "{l:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_error_nested_in_the_result_envelope_is_detected() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/apps/TKN/builds/baseline"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": false,
+                "result": { "error": { "type": "ApplicationNotFoundError" } }
+            })))
+            .mount(&server)
+            .await;
+        let q = BaselineQuery {
+            package_id: "p",
+            format: "js",
+            build_configuration: "",
+            exclude_uuid: None,
+        };
+        let l = lookup_baseline(&server.uri(), "TKN", &q, RetryPolicy::none()).await;
+        assert!(
+            matches!(l, Lookup::Unavailable(Error::AppTokenRejected)),
+            "{l:?}"
+        );
+    }
+
+    #[test]
+    fn baseline_size_must_be_a_positive_whole_number_that_fits_i64() {
+        let size =
+            |v: serde_json::Value| Baseline::from_build(&serde_json::json!({ "artifact_size": v }));
+        assert_eq!(size(serde_json::json!(1000)).unwrap().artifact_size, 1000);
+        assert!(size(serde_json::json!(0.5)).is_none());
+        assert!(size(serde_json::json!(1000.5)).is_none());
+        assert!(size(serde_json::json!(0)).is_none());
+        assert!(size(serde_json::json!(1e19)).is_none());
+        assert!(size(serde_json::json!("12")).is_none());
+    }
+
     // ── prepare() (skip conditions + baseline fetch) ────────────────
 
     #[tokio::test]
@@ -779,6 +1042,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/v2/apps/TKN/builds/baseline"))
             .respond_with(ResponseTemplate::new(500))
+            .expect(3)
             .mount(&server)
             .await;
         let env = env_of(&[
@@ -786,8 +1050,16 @@ mod tests {
             ("BUGSEE_SIZE_CHECK_FAIL_PCT", "10"),
         ]);
         let uri = server.uri();
-        // A 5xx must NEVER fail the build — degrade to skip.
-        let p = prepare(&env, &uri, "TKN", Some("com.example.app"), "Release").await;
+        // A 5xx must NEVER fail the build — degrade to skip (after retrying).
+        let p = prepare_with(
+            &env,
+            &uri,
+            "TKN",
+            Some("com.example.app"),
+            "Release",
+            RetryPolicy::fast(3),
+        )
+        .await;
         assert!(p.is_none());
     }
 

@@ -6,6 +6,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **`build baseline` and `build size-check`: the size check for every artefact format (#121).** The check
+  was reachable only through `xcode post-action` (and hardcoded `format=ipa`), so the JavaScript bundler
+  plugins queried the endpoint with a plain `fetch` and lost the CLI's `HTTP_PROXY`/`HTTPS_PROXY`
+  handling and its retry of 408/429/5xx and transport errors. `build baseline` prints the baseline;
+  `build size-check --artifact-size N` evaluates the `BUGSEE_SIZE_CHECK_*` thresholds (or flags) with the
+  same evaluator and prints a `pass`/`warn`/`fail`/`skipped` verdict (`--json`). Exit 0 for pass, warn and
+  skipped, 40 for fail; an unreachable server is `skipped` (`baseline_unavailable`) and never fails the
+  build unless `--fail-on-error` (21/30/31). `--exclude-uuid` is forwarded to the baseline lookup only
+  when given. `xcode post-action`'s own baseline lookup now also retries (2 attempts, shared with `build`). **New capability: an integrator
+  must raise its minimum CLI version to the release containing it.**
+
 ### Security
 - **`ios-deps` no longer sends credentials embedded in a Swift package URL ([#113]).** The
   `url` of an SPM dependency (`Package.resolved` `location` / `repositoryURL`) was copied

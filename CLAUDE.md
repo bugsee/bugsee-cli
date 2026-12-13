@@ -54,7 +54,7 @@ builds the tokio runtime, and dispatches.
   `xcode` (post-action, upload-dsyms), `portable_pdb` (`--type portable-pdb` and
   `convert --to bmf`: .NET assemblies + portable PDBs -> BMF). `mod.rs` defines the top-level `Cli`/`Command` and
   `dispatch`. The Xcode post-action's helpers live alongside: `xcactivitylog`
-  (build-timings decode), `xcode_ipa` (`.app`→`.ipa` packaging + Mach-O UUID),
+  (build-timings decode), `build` (format-agnostic `build baseline` / `build size-check`, sharing `size_check`'s lookup + evaluator), `xcode_ipa` (`.app`→`.ipa` packaging + Mach-O UUID),
   `size_check` (in-build size gate).
 - `src/upload/` — upload transports + shared HTTP. `http` owns the one reqwest
   client, retry/backoff, the telemetry header, and log truncation — ALL network
