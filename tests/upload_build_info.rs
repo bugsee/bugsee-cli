@@ -538,3 +538,173 @@ async fn an_echoing_registration_error_page_never_leaks_the_app_token() {
     assert!(!all.contains(TOKEN), "app token leaked: {all}");
     assert!(all.contains("502"), "the status is still reported: {all}");
 }
+
+/// Mock a chunked run up to (and including) the chunk PUT: options, check (one missing chunk) and
+/// the chunk PUT answering `put_status`. The caller mounts the final `/builds/chunked` answer.
+async fn mount_chunked_prelude(server: &MockServer, put_status: u16) {
+    Mock::given(method("GET"))
+        .and(wm_path("/v2/apps/TKN/builds/chunk-options"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "result": { "chunk_size": 1048576, "max_chunks": 100 }
+        })))
+        .mount(server)
+        .await;
+    // Every distinct sha1 is "missing" and uploads to /c, whatever the (zip) content hashes to.
+    struct Check(String);
+    impl wiremock::Respond for Check {
+        fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            let list = body["sha1_list"].as_array().unwrap().clone();
+            let urls: serde_json::Map<String, serde_json::Value> = list
+                .iter()
+                .map(|h| {
+                    (
+                        h.as_str().unwrap().to_string(),
+                        format!("{}/c", self.0).into(),
+                    )
+                })
+                .collect();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": { "missing": list, "upload_urls": urls }
+            }))
+        }
+    }
+    Mock::given(method("POST"))
+        .and(wm_path("/v2/apps/TKN/builds/chunks/check"))
+        .respond_with(Check(server.uri()))
+        .mount(server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(wm_path("/c"))
+        .respond_with(ResponseTemplate::new(put_status))
+        .mount(server)
+        .await;
+}
+
+fn upload_build_chunked_json(
+    uri: String,
+    payload: String,
+    artifact: String,
+) -> std::process::Output {
+    cli()
+        .env("RUST_LOG", "trace")
+        .args([
+            "--app-token",
+            "TKN",
+            "--endpoint",
+            &uri,
+            "upload",
+            "build",
+            "--payload-json",
+            &payload,
+            "--artifact",
+            &artifact,
+            "--chunked",
+            "--json",
+        ])
+        .output()
+        .unwrap()
+}
+
+/// `--chunked --json`: the final submit answers 2xx but its body is unusable (not JSON, empty, no
+/// `build_id`). The server may have created the build, so stdout carries the same object as the
+/// single-PUT path -- `build_registered: true`, `build_id: null`, an `error` -- and the exit stays
+/// non-zero. A proxy page echoing the app token never reaches stdout or stderr.
+#[tokio::test(flavor = "multi_thread")]
+async fn chunked_json_prints_the_object_when_the_submit_2xx_body_is_unusable() {
+    let bodies: [(u16, &str); 4] = [
+        (200, "<html>welcome TKN api_key=zzzzzzzzzz</html>"),
+        (200, ""),
+        (200, r#"{"ok":true,"result":{}}"#),
+        (204, ""),
+    ];
+    for (status, body) in bodies {
+        let server = MockServer::start().await;
+        mount_chunked_prelude(&server, 200).await;
+        Mock::given(method("POST"))
+            .and(wm_path("/v2/apps/TKN/builds/chunked"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body))
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let payload = write(tmp.path(), "p.json", r#"{"uuid":"abc"}"#);
+        let artifact = write(tmp.path(), "app.apk", "bytes");
+        let uri = server.uri();
+        let out =
+            tokio::task::spawn_blocking(move || upload_build_chunked_json(uri, payload, artifact))
+                .await
+                .unwrap();
+        assert_eq!(out.status.code(), Some(30), "{status} {body:?}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let v: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("stdout is one JSON object ({e}): {stdout:?}"));
+        assert_eq!(v["build_registered"], true, "{v}");
+        assert!(v["build_id"].is_null(), "{v}");
+        assert_eq!(v["dry_run"], false);
+        assert_eq!(v["sidecar_failures"], serde_json::json!([]));
+        assert!(!v["error"].as_str().unwrap().is_empty(), "{v}");
+        let all = format!("{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!all.contains("zzzzzzzzzz"), "credential leaked: {all}");
+    }
+}
+
+/// A usable submit answer is unchanged: the success object, id present, no `error`.
+#[tokio::test(flavor = "multi_thread")]
+async fn chunked_json_success_object_is_unchanged() {
+    let server = MockServer::start().await;
+    mount_chunked_prelude(&server, 200).await;
+    Mock::given(method("POST"))
+        .and(wm_path("/v2/apps/TKN/builds/chunked"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true, "result": { "build_id": "b-ch" }
+        })))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = write(tmp.path(), "p.json", r#"{"uuid":"abc"}"#);
+    let artifact = write(tmp.path(), "app.apk", "bytes");
+    let uri = server.uri();
+    let out =
+        tokio::task::spawn_blocking(move || upload_build_chunked_json(uri, payload, artifact))
+            .await
+            .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["build_registered"], true);
+    assert_eq!(v["build_id"], "b-ch");
+    assert!(v.get("error").is_none(), "{v}");
+}
+
+/// `--chunked --json`: a chunk PUT fails. The submit (which registers) never ran, so nothing was
+/// registered and stdout stays empty, exit non-zero -- also when the submit itself is refused (non-2xx).
+#[tokio::test(flavor = "multi_thread")]
+async fn chunked_json_prints_nothing_when_a_chunk_put_or_the_submit_fails() {
+    for (put_status, submit_status) in [(403u16, 200u16), (200, 502)] {
+        let server = MockServer::start().await;
+        mount_chunked_prelude(&server, put_status).await;
+        Mock::given(method("POST"))
+            .and(wm_path("/v2/apps/TKN/builds/chunked"))
+            .respond_with(
+                ResponseTemplate::new(submit_status).set_body_json(serde_json::json!({
+                    "result": { "build_id": "never" }
+                })),
+            )
+            .expect(if put_status == 200 { 1 } else { 0 })
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let payload = write(tmp.path(), "p.json", r#"{"uuid":"abc"}"#);
+        let artifact = write(tmp.path(), "app.apk", "bytes");
+        let uri = server.uri();
+        let out =
+            tokio::task::spawn_blocking(move || upload_build_chunked_json(uri, payload, artifact))
+                .await
+                .unwrap();
+        assert_eq!(out.status.code(), Some(30), "{out:?}");
+        assert!(
+            out.stdout.is_empty(),
+            "put {put_status} submit {submit_status}: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}

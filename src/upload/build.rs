@@ -213,6 +213,7 @@ async fn run_inner(
             params.app_token,
             &zip_path,
             &metadata,
+            registered,
         )
         .await?;
         (
