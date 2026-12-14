@@ -136,9 +136,11 @@ pub enum UploadCommand {
         /// double-register). When the artefact PUT fails after registration (the default single-PUT path) the
         /// object is still printed, with `build_registered` true, the `build_id` and an extra
         /// `"error":str`, and the exit code stays non-zero. An error before registration prints nothing.
-        /// With `--chunked` the registration is the last request, and a 2xx with an unusable body leaves
-        /// stdout empty although the server may have created the build: empty stdout does not prove "never
-        /// registered" there.
+        /// With `--chunked` the build-creating submit is the last request, so the object is printed
+        /// when it answered 2xx with an unusable body (the build may exist: `build_registered` true,
+        /// `build_id` null when none came back). A failure in any earlier chunked step (options, check,
+        /// chunk PUTs) registered nothing and prints nothing; a refused (non-2xx) or transport-failed
+        /// submit prints nothing either, which does not prove the build was never created.
         #[arg(long)]
         json: bool,
     },

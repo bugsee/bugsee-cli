@@ -19,14 +19,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the HTTP-client error text no longer carries the request URL. Storage-PUT error handling from #136 is unchanged.
 
 ### Fixed
+- **`upload build --chunked --json` prints its object when the submit's 2xx body is unusable (#138).** The
+  final `/builds/chunked` request creates the build; when it answered 2xx but the body was unreadable, not
+  JSON or had no `build_id`, stdout stayed empty although the server may have created the build. It now
+  carries the same object as the single-PUT path (`build_registered: true`, `build_id: null`, `error`,
+  server text redacted) and the exit stays non-zero. A failure in an earlier chunked step (options, check,
+  a chunk PUT) registered nothing and prints nothing; a refused (non-2xx) or transport-failed submit also
+  prints nothing, which does not prove the server never created the build.
 - **`xcode post-action` size check: an unusable baseline is a skip with a notice (#133).** When the baseline
   lookup cannot be used (an unparseable or `build`-less response body, a non-2xx answer, an unreachable
   server), a `Bugsee size check skipped: baseline unavailable (...)` line now goes to stderr instead of
   only a low-level log line, so a broken or proxied response no longer looks like a first build. The exit
   code is unchanged.
 - **`upload build --json` prints its object on a failure after registration too (#135).** When the build
-  registered but the artefact PUT then failed (the default single-PUT path; with `--chunked` an unusable 2xx
-  registration body still leaves stdout empty), stdout now carries the JSON object with
+  registered but the artefact PUT then failed (the default single-PUT path; `--chunked` followed in #138), stdout now carries the JSON object with
   `build_registered: true`, the `build_id` and an `error` field; the exit code stays non-zero. `build_id` is
   now `null` (not `""`) in both objects when the server returned no id. An error
   before registration still prints nothing.

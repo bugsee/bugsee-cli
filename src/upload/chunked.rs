@@ -53,6 +53,11 @@ struct ChunkOptions {
 /// Upload `artifact_zip` via the chunked protocol and submit the build.
 /// `metadata` is the registration body (uuid / package_id / version / build /
 /// format + `request_*_upload` flags); the CLI appends `chunks`.
+///
+/// `registered` is set as soon as the server has answered the final `/builds/chunked` submit with a
+/// 2xx -- that request creates the build, so an unusable body (unreadable, not JSON, no `build_id`)
+/// is an `Err` with `registered` already `Some` (the id, or `""` when none came back). Every earlier
+/// step (options, check, chunk PUTs) fails before anything is registered and leaves it `None`.
 pub async fn upload(
     client: &reqwest::Client,
     policy: RetryPolicy,
@@ -60,6 +65,7 @@ pub async fn upload(
     app_token: &str,
     artifact_zip: &Path,
     metadata: &Map<String, Value>,
+    registered: &mut Option<String>,
 ) -> Result<ChunkedOutcome> {
     let opts = get_chunk_options(client, policy, endpoint, app_token).await?;
 
@@ -106,7 +112,10 @@ pub async fn upload(
         put_chunk(client, policy, artifact_zip, index, opts.chunk_size, url).await?;
     }
 
-    submit_chunked(client, policy, endpoint, app_token, metadata, &hashes).await
+    submit_chunked(
+        client, policy, endpoint, app_token, metadata, &hashes, registered,
+    )
+    .await
 }
 
 /// `.../builds<suffix>` — mirrors the Gradle plugin's `ApiEndpoint.buildsUrl`.
@@ -325,6 +334,7 @@ async fn submit_chunked(
     app_token: &str,
     metadata: &Map<String, Value>,
     hashes: &[String],
+    registered: &mut Option<String>,
 ) -> Result<ChunkedOutcome> {
     let url = builds_url(endpoint, app_token, "/chunked");
     let mut body = metadata.clone();
@@ -343,6 +353,10 @@ async fn submit_chunked(
     })
     .await?;
     let status = resp.status();
+    if status.is_success() {
+        // A 2xx means the server created the build, whatever the body turns out to hold.
+        *registered = Some(String::new());
+    }
     let text = resp.text().await.map_err(|e| {
         Error::UploadTransport(format!("reading /builds/chunked: {}", e.without_url()))
     })?;
@@ -362,9 +376,10 @@ async fn submit_chunked(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    *registered = Some(build_id.clone());
     if build_id.is_empty() {
         // A 2xx without build_id means the worker pipeline has no key — fail
-        // loud so the caller falls back to single-PUT.
+        // loud so the failure is reported.
         return Err(Error::UploadServer {
             status: status.as_u16(),
             message: "/builds/chunked returned 2xx without build_id".into(),
@@ -544,6 +559,7 @@ mod tests {
         let mut metadata = Map::new();
         metadata.insert("uuid".into(), Value::String("u1".into()));
         let uri = server.uri();
+        let mut registered = None;
         let out = upload(
             &client,
             RetryPolicy::fast(3),
@@ -551,9 +567,11 @@ mod tests {
             "TKN",
             &artefact,
             &metadata,
+            &mut registered,
         )
         .await
         .unwrap();
+        assert_eq!(registered.as_deref(), Some("b1"));
         assert_eq!(out.build_id, "b1");
         assert_eq!(out.build_info_endpoint, "");
         assert_eq!(out.dependencies_endpoint, "https://x/deps");
@@ -599,6 +617,7 @@ mod tests {
         metadata.insert("uuid".into(), Value::String("u1".into()));
         let _ = hashes;
         let uri = server.uri();
+        let mut registered = None;
         let err = upload(
             &client,
             RetryPolicy::none(),
@@ -606,10 +625,12 @@ mod tests {
             "TKN",
             &artefact,
             &metadata,
+            &mut registered,
         )
         .await
         .unwrap_err();
         assert!(matches!(err, Error::UploadServer { .. }), "got: {err:?}");
+        assert_eq!(registered.as_deref(), Some(""), "2xx = registered, no id");
     }
 
     #[tokio::test]
@@ -646,9 +667,17 @@ mod tests {
             check_chunks(&client, policy, &ep, TOKEN, &["h".to_string()])
                 .await
                 .unwrap_err(),
-            submit_chunked(&client, policy, &ep, TOKEN, &Map::new(), &["h".to_string()])
-                .await
-                .unwrap_err(),
+            submit_chunked(
+                &client,
+                policy,
+                &ep,
+                TOKEN,
+                &Map::new(),
+                &["h".to_string()],
+                &mut None,
+            )
+            .await
+            .unwrap_err(),
         ];
         for e in errors {
             let msg = e.to_string();
@@ -657,5 +686,145 @@ mod tests {
                 assert!(!msg.contains(leak), "{leak} leaked: {msg}");
             }
         }
+    }
+
+    /// What `registered` says after the final submit, per answer. A 2xx creates the build whatever
+    /// its body holds; anything else (and every step before the submit) leaves it untouched.
+    #[tokio::test]
+    async fn submit_reports_registration_per_answer() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let cases: [(ResponseTemplate, Option<&str>); 6] = [
+            (
+                ResponseTemplate::new(200).set_body_string("<html>ok</html>"),
+                Some(""),
+            ),
+            (ResponseTemplate::new(204), Some("")),
+            (
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"result": {}})),
+                Some(""),
+            ),
+            (
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"result": {"build_id": "b9"}})),
+                Some("b9"),
+            ),
+            (
+                ResponseTemplate::new(502).set_body_string("bad gateway"),
+                None,
+            ),
+            (ResponseTemplate::new(400).set_body_string("{}"), None),
+        ];
+        for (resp, want) in cases {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v2/apps/TKN/builds/chunked"))
+                .respond_with(resp)
+                .mount(&server)
+                .await;
+            let client = http::build_client().unwrap();
+            let mut registered = None;
+            let _ = submit_chunked(
+                &client,
+                RetryPolicy::none(),
+                &server.uri(),
+                "TKN",
+                &Map::new(),
+                &["h".to_string()],
+                &mut registered,
+            )
+            .await;
+            assert_eq!(registered.as_deref(), want);
+        }
+    }
+
+    /// A chunk PUT that fails stops the run before the submit: nothing is registered.
+    #[tokio::test]
+    async fn a_chunk_put_failure_leaves_registered_unset() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let artefact = tmp.path().join("upload.zip");
+        std::fs::write(&artefact, [1, 2, 3, 4]).unwrap();
+        let hashes = compute_chunk_hashes(&artefact, 4).unwrap();
+        Mock::given(method("GET"))
+            .and(path("/v2/apps/TKN/builds/chunk-options"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"result": {"chunk_size": 4, "max_chunks": 100}}),
+                ),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/apps/TKN/builds/chunks/check"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": {"missing": hashes,
+                           "upload_urls": {hashes[0].clone(): format!("{}/c", server.uri())}}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/c"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/apps/TKN/builds/chunked"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = http::build_client().unwrap();
+        let mut registered = None;
+        let err = upload(
+            &client,
+            RetryPolicy::none(),
+            &server.uri(),
+            "TKN",
+            &artefact,
+            &Map::new(),
+            &mut registered,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::UploadServer { status: 403, .. }),
+            "{err:?}"
+        );
+        assert_eq!(registered, None);
+    }
+
+    /// A 2xx whose body then fails to arrive (connection cut short of its Content-Length) still
+    /// counts as registered: the status line already said the server accepted the submit.
+    #[tokio::test]
+    async fn a_2xx_with_an_unreadable_body_is_registered() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = sock.read(&mut buf);
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"re")
+                .unwrap();
+        });
+        let client = http::build_client().unwrap();
+        let mut registered = None;
+        let err = submit_chunked(
+            &client,
+            RetryPolicy::none(),
+            &format!("http://{addr}"),
+            "TKN",
+            &Map::new(),
+            &["h".to_string()],
+            &mut registered,
+        )
+        .await
+        .unwrap_err();
+        t.join().unwrap();
+        assert!(matches!(err, Error::UploadTransport(_)), "{err:?}");
+        assert_eq!(registered.as_deref(), Some(""));
     }
 }
