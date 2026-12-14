@@ -139,7 +139,8 @@ pub enum UploadCommand {
         /// With `--chunked` the build-creating submit is the last request, so the object is printed
         /// when it answered 2xx with an unusable body (the build may exist: `build_registered` true,
         /// `build_id` null when none came back). A failure in any earlier chunked step (options, check,
-        /// chunk PUTs) or a refused submit prints nothing.
+        /// chunk PUTs) registered nothing and prints nothing; a refused (non-2xx) or transport-failed
+        /// submit prints nothing either, which does not prove the build was never created.
         #[arg(long)]
         json: bool,
     },

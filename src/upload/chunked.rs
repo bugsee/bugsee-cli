@@ -379,7 +379,7 @@ async fn submit_chunked(
     *registered = Some(build_id.clone());
     if build_id.is_empty() {
         // A 2xx without build_id means the worker pipeline has no key — fail
-        // loud so the caller falls back to single-PUT.
+        // loud so the failure is reported.
         return Err(Error::UploadServer {
             status: status.as_u16(),
             message: "/builds/chunked returned 2xx without build_id".into(),
@@ -794,5 +794,37 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(registered, None);
+    }
+
+    /// A 2xx whose body then fails to arrive (connection cut short of its Content-Length) still
+    /// counts as registered: the status line already said the server accepted the submit.
+    #[tokio::test]
+    async fn a_2xx_with_an_unreadable_body_is_registered() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = sock.read(&mut buf);
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"re")
+                .unwrap();
+        });
+        let client = http::build_client().unwrap();
+        let mut registered = None;
+        let err = submit_chunked(
+            &client,
+            RetryPolicy::none(),
+            &format!("http://{addr}"),
+            "TKN",
+            &Map::new(),
+            &["h".to_string()],
+            &mut registered,
+        )
+        .await
+        .unwrap_err();
+        t.join().unwrap();
+        assert!(matches!(err, Error::UploadTransport(_)), "{err:?}");
+        assert_eq!(registered.as_deref(), Some(""));
     }
 }

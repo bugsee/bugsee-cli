@@ -24,7 +24,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   JSON or had no `build_id`, stdout stayed empty although the server may have created the build. It now
   carries the same object as the single-PUT path (`build_registered: true`, `build_id: null`, `error`,
   server text redacted) and the exit stays non-zero. A failure in an earlier chunked step (options, check,
-  a chunk PUT) or a refused (non-2xx) submit still prints nothing: nothing was registered.
+  a chunk PUT) registered nothing and prints nothing; a refused (non-2xx) or transport-failed submit also
+  prints nothing, which does not prove the server never created the build.
 - **`xcode post-action` size check: an unusable baseline is a skip with a notice (#133).** When the baseline
   lookup cannot be used (an unparseable or `build`-less response body, a non-2xx answer, an unreachable
   server), a `Bugsee size check skipped: baseline unavailable (...)` line now goes to stderr instead of

@@ -119,11 +119,11 @@ pub async fn run(params: Params<'_>, policy: RetryPolicy) -> Result<Outcome> {
 
 /// [`run`] that also reports whether the build got registered before the run ended, so a caller can
 /// tell "registered, a later step failed" from "never registered" when the result is an `Err`.
-/// Only the single-PUT artefact path sets `Some(id)` (`id` is empty when the server returned no build
-/// id): it is the one path with a failure step AFTER an acknowledged registration. On the chunked and
-/// register-only paths this stays `None`, which means "no registration was acknowledged", not "none
-/// exists": a 2xx with an unusable body is an error there although the server may have created the
-/// build. Read it on `Err` only.
+/// Set to `Some(id)` (`id` is empty when the server returned no build id) once a registration was
+/// acknowledged: on the single-PUT path after the registration POST, on the chunked path once the
+/// final `/builds/chunked` submit answered 2xx (even with an unusable body). `None` means "no
+/// registration was acknowledged", not "none exists": a non-2xx or a transport failure on the
+/// registering request may still have created the build. Read it on `Err` only.
 pub async fn run_reporting(
     params: Params<'_>,
     policy: RetryPolicy,
