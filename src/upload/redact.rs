@@ -18,23 +18,28 @@ static APP_SEGMENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)(apps(?:/|%2f|\\/))[^/?#&"'<>\s\\]+"#).expect("static regex")
 });
 
-/// A query string or fragment: from `?`/`#` to the end of the URL-ish run. Covers presigned
-/// signatures, `X-Amz-*`, `api_key=...` and anything else a URL carries after the path. Runs of
-/// `&amp;` (HTML-escaped separators) stay inside the match.
+/// A query string or fragment glued to a URL (a non-space character right before the `?`/`#`): to the
+/// end of the URL-ish run, with or without `=`. Covers presigned signatures, `X-Amz-*`, `api_key=...`
+/// and anything else a URL carries after the path. A JSON-escaped ampersand (`&`) stays inside.
 static QUERY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"[?](?:[^\s"'<>\\]|\\u0026)*[=](?:[^\s"'<>\\]|\\u0026)*"#).expect("static regex")
+    Regex::new(r#"([^\s"'<>\\])[?#](?:[^\s"'<>\\]|\\u0026)+"#).expect("static regex")
 });
 
-/// A key-value pair naming a credential (`api_key: abc`, `"token":"abc"`, `Authorization: Bearer abc`).
-static CREDENTIAL_PAIR: LazyLock<Regex> = LazyLock::new(|| {
+/// An explicit credential assignment, of ANY value length: `api_key: abc`, `"token":"abc"`, the
+/// JSON-escaped `{\"api_key\":\"abc\"}`, `Authorization: Bearer abc`.
+static CREDENTIAL_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)((?:api[_\s-]?key|access[_-]?key|app[_-]?token|token|secret|password|passwd|authorization|signature|credential)[a-z_-]*["']?(?:\s*[:=]\s*|\s+)["']?(?:(?:bearer|basic|token)\s+)?)[^\s"'&,;<>}]{8,}"#,
+        r#"(?i)((?:api[_\s-]?key|access[_-]?key|app[_-]?token|token|secret|password|passwd|authorization|signature|credential)[a-z_-]*\\?["']?\s*[:=]\s*\\?["']?(?:(?:bearer|basic|token)\s+)?)[^\s"'&,;<>}\\]+"#,
     )
     .expect("static regex")
 });
 
-/// A run of 20+ letters/digits/`-`/`_` holding a digit: the shape of a token, key or signature,
-/// never of prose.
+/// A credential name followed by a bare space and a long value (`apikey abcdef123456`). Only the
+/// key-like names: with `token`/`signature`/`password` a space is prose ("token rejected").
+static CREDENTIAL_SPACE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)((?:api[_\s-]?key|access[_-]?key)\s+)[^\s]{8,}").expect("static regex")
+});
+
 /// A bare `Bearer <value>` / `Basic <value>` credential with no name before it.
 static BARE_SCHEME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b((?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{8,}").expect("static regex")
@@ -43,6 +48,10 @@ static BARE_SCHEME: LazyLock<Regex> = LazyLock::new(|| {
 /// `8-4-4-4-12` hex: a build / debug id the caller needs in the message, not a secret shape (the app
 /// token is masked by exact value and by its `/apps/<token>` position before this check runs).
 fn is_uuid(s: &str) -> bool {
+    // Undashed 32 (Mach-O UUID) / 40 (ELF build-id, SHA-1) hex are ids too.
+    if matches!(s.len(), 32 | 40) && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
     let groups: Vec<&str> = s.split('-').collect();
     groups.len() == 5
         && groups
@@ -51,6 +60,8 @@ fn is_uuid(s: &str) -> bool {
             .all(|(g, n)| g.len() == n && g.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// A run of 20+ letters/digits/`-`/`_`: the shape of a token, key or signature, never of prose (only
+/// those holding a digit, and not an id, are masked).
 static LONG_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z0-9_-]{20,}").expect("static regex"));
 
@@ -58,8 +69,7 @@ static LONG_TOKEN: LazyLock<Regex> =
 ///
 /// `secrets` are exact values the caller knows (the app token); they are masked wherever they
 /// appear, whatever shape they have. Beyond that the text is scrubbed by shape: the token segment
-/// of an `/apps/<token>/` path, every query string, `key=value` pairs that name a
-/// credential, and long token-like runs. Redaction runs BEFORE truncation so a secret cut in half
+/// of an `/apps/<token>/` path, every query string, credential assignments, and long token-like runs. Redaction runs BEFORE truncation so a secret cut in half
 /// by the limit cannot slip through as an unrecognisable prefix.
 pub fn body_preview(text: &str, max: usize, secrets: &[&str]) -> String {
     let mut s = text.to_string();
@@ -70,8 +80,9 @@ pub fn body_preview(text: &str, max: usize, secrets: &[&str]) -> String {
         s = re.replace_all(&s, MASK).into_owned();
     }
     let s = APP_SEGMENT.replace_all(&s, format!("${{1}}{MASK}").as_str());
-    let s = QUERY.replace_all(&s, format!("?{MASK}").as_str());
-    let s = CREDENTIAL_PAIR.replace_all(&s, format!("${{1}}{MASK}").as_str());
+    let s = QUERY.replace_all(&s, format!("${{1}}?{MASK}").as_str());
+    let s = CREDENTIAL_ASSIGN.replace_all(&s, format!("${{1}}{MASK}").as_str());
+    let s = CREDENTIAL_SPACE.replace_all(&s, format!("${{1}}{MASK}").as_str());
     let s = BARE_SCHEME.replace_all(&s, format!("${{1}}{MASK}").as_str());
     let s = LONG_TOKEN.replace_all(&s, |c: &regex::Captures| {
         let m = &c[0];
@@ -166,6 +177,40 @@ mod tests {
     }
 
     #[test]
+    fn short_and_json_escaped_credential_assignments_are_masked() {
+        for body in [
+            r#"{"password":"abc123"}"#,
+            r#"{"message":"upstream sent {\"api_key\":\"abc123xyz\"}"}"#,
+            "password: abc123",
+        ] {
+            let out = body_preview(body, 200, &[]);
+            assert!(!out.contains("abc123"), "{body} -> {out}");
+        }
+    }
+
+    #[test]
+    fn keyless_queries_and_fragments_on_a_url_are_masked_but_prose_marks_are_not() {
+        let out = body_preview(
+            "see https://x.test/cb#opaquevalue and https://x.test/cb?opaque",
+            200,
+            &[],
+        );
+        assert_eq!(
+            out,
+            "see https://x.test/cb?REDACTED and https://x.test/cb?REDACTED"
+        );
+        let prose = "Why? see issue #137 and token rejected";
+        assert_eq!(body_preview(prose, 200, &[]), prose);
+    }
+
+    #[test]
+    fn undashed_hex_build_ids_survive() {
+        let ids =
+            "mach-o 0123456789abcdef0123456789abcdef elf 0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(body_preview(ids, 200, &[]), ids);
+    }
+
+    #[test]
     fn an_empty_secret_is_ignored() {
         assert_eq!(body_preview("plain text", 100, &[""]), "plain text");
     }
@@ -254,7 +299,7 @@ mod tests {
     #[test]
     fn build_ids_and_prose_after_credential_words_survive() {
         let out = body_preview(
-            "Build 3F2504E0-4F89-41D3-9A0C-0305E82C3301 already exists; invalid token: expired",
+            "Build 3F2504E0-4F89-41D3-9A0C-0305E82C3301 already exists; invalid token provided",
             200,
             &[],
         );
@@ -262,7 +307,7 @@ mod tests {
             out.contains("3F2504E0-4F89-41D3-9A0C-0305E82C3301"),
             "{out}"
         );
-        assert!(out.contains("invalid token: expired"), "{out}");
+        assert!(out.contains("invalid token provided"), "{out}");
     }
 
     #[test]

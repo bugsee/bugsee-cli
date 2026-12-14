@@ -580,6 +580,7 @@ async fn an_echoing_error_page_never_leaks_the_app_token_e2e() {
         })
         .await
         .unwrap();
+        assert_clean_report(&out);
         let (stdout, stderr) = (
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr),

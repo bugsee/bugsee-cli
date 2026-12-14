@@ -525,7 +525,11 @@ async fn an_echoing_registration_error_page_never_leaks_the_app_token() {
     })
     .await
     .unwrap();
-    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(out.status.code(), Some(30), "{out:?}");
+    assert!(
+        out.stdout.is_empty(),
+        "a failure before registration prints no JSON: {out:?}"
+    );
     let all = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.stdout),
