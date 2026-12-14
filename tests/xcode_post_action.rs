@@ -504,3 +504,95 @@ async fn first_build_baseline_prints_no_skip_notice_e2e() {
     .unwrap();
     assert_clean_report(&out);
 }
+
+/// A proxy / captive-portal error page: it echoes the request URL (path AND query) back in HTML.
+struct EchoProxyPage {
+    status: u16,
+}
+
+impl wiremock::Respond for EchoProxyPage {
+    fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+        ResponseTemplate::new(self.status).set_body_string(format!(
+            "<html><title>Error</title><body><h1>The gateway could not fetch {url}</h1>\
+             <p>GET {path}?{query} HTTP/1.1</p></body></html>",
+            url = req.url,
+            path = req.url.path(),
+            query = req.url.query().unwrap_or(""),
+        ))
+    }
+}
+
+/// Spec "URL redaction": the app token never reaches stdout or stderr, however the baseline lookup
+/// fails -- an echoing 502 page, or a 200 whose body is that same page -- and at the most verbose
+/// log level too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_echoing_error_page_never_leaks_the_app_token_e2e() {
+    const TOKEN: &str = "7f3a9c1e-55b2-4d0e-9a41-0c8e2b6d1f37";
+    for status in [502u16, 200] {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (archive, srcroot, dsym_dir) = make_release_archive(tmp.path());
+
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/v2/apps/{TOKEN}/builds/baseline")))
+            .respond_with(EchoProxyPage { status })
+            .expect(1..)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(wm_path(format!("/v2/apps/{TOKEN}/builds")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true, "result": { "build_id": "b1" }
+            })))
+            .mount(&server)
+            .await;
+
+        let endpoint = server.uri();
+        let (a, s, d) = (
+            archive.to_string_lossy().into_owned(),
+            srcroot.to_string_lossy().into_owned(),
+            dsym_dir.to_string_lossy().into_owned(),
+        );
+        let out = tokio::task::spawn_blocking(move || {
+            cli()
+                .args([
+                    "--endpoint",
+                    &endpoint,
+                    "--app-token",
+                    TOKEN,
+                    "xcode",
+                    "post-action",
+                    "--force-foreground",
+                    "--enable-size-check",
+                    "--size-check-fail-bytes",
+                    "1",
+                ])
+                .env("RUST_LOG", "trace")
+                .env("ACTION", "install")
+                .env("ARCHIVE_PATH", &a)
+                .env("CONFIGURATION", "Release")
+                .env("SRCROOT", &s)
+                .env("DWARF_DSYM_FOLDER_PATH", &d)
+                .assert()
+                .success()
+                .get_output()
+                .clone()
+        })
+        .await
+        .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(
+            stderr.contains("Bugsee size check skipped: baseline unavailable"),
+            "status {status}: the skip notice is still printed: {stderr}"
+        );
+        for (name, text) in [("stdout", &stdout), ("stderr", &stderr)] {
+            assert!(
+                !text.contains(TOKEN),
+                "status {status}: app token leaked to {name}: {text}"
+            );
+        }
+    }
+}

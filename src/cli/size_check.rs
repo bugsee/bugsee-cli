@@ -438,10 +438,9 @@ pub async fn lookup_baseline(
         } else {
             Error::UploadServer {
                 status: status.as_u16(),
-                message: format!(
-                    "baseline lookup failed — body preview: {}",
-                    http::truncate_for_log(&text, 200)
-                ),
+                // Status and reason class only: the body is a server's (or a proxy's) text and may
+                // echo the request URL, app token included. Never printed, at any log level.
+                message: "baseline lookup failed (non-2xx or error response)".into(),
             }
         });
     }
@@ -453,10 +452,8 @@ pub async fn lookup_baseline(
         Some(Value::Null) => Lookup::Response { build: None },
         _ => Lookup::Unavailable(Error::UploadServer {
             status: status.as_u16(),
-            message: format!(
-                "baseline response could not be parsed (no usable `build` field) — body preview: {}",
-                http::truncate_for_log(&text, 200)
-            ),
+            // Reason class only, as above: no body text.
+            message: "baseline response could not be parsed (no usable `build` field)".into(),
         }),
     }
 }

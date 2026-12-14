@@ -26,6 +26,7 @@ use serde_json::{Map, Value};
 use crate::compress::{self, Strategy, ZipEntry};
 use crate::error::{Error, Result};
 use crate::upload::http::{self, RetryPolicy};
+use crate::upload::redact;
 
 /// Outcome of a build-info upload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,14 +211,16 @@ async fn register(
     .await?;
 
     let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| Error::UploadTransport(format!("reading registration response: {e}")))?;
+    let text = resp.text().await.map_err(|e| {
+        Error::UploadTransport(format!(
+            "reading registration response: {}",
+            e.without_url()
+        ))
+    })?;
     if !status.is_success() {
         return Err(Error::UploadServer {
             status: status.as_u16(),
-            message: http::truncate_for_log(&text, 512),
+            message: redact::body_preview(&text, 512, &[app_token]),
         });
     }
 
@@ -225,7 +228,7 @@ async fn register(
         status: status.as_u16(),
         message: format!(
             "registration response was not valid JSON: {e} — body preview: {}",
-            http::truncate_for_log(&text, 200)
+            redact::body_preview(&text, 200, &[app_token])
         ),
     })?;
 
@@ -255,7 +258,11 @@ async fn register(
             let msg = payload.message.unwrap_or_else(|| "(no message)".into());
             return Err(Error::UploadServer {
                 status: status.as_u16(),
-                message: format!("server returned error: type={kind} message={msg}"),
+                message: format!(
+                    "server returned error: type={} message={}",
+                    redact::body_preview(kind, 64, &[app_token]),
+                    redact::body_preview(&msg, 512, &[app_token])
+                ),
             });
         }
     }
@@ -745,5 +752,83 @@ mod tests {
         };
         let err = run(params, RetryPolicy::none()).await.unwrap_err();
         assert_eq!(err.exit_code(), ExitCode::InputInvalid);
+    }
+
+    /// A proxy page echoing the request URL and a credential, answering with `status`.
+    struct EchoPage(u16);
+    impl wiremock::Respond for EchoPage {
+        fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+            ResponseTemplate::new(self.0).set_body_string(format!(
+                "<html>gateway error for {} api_key=zzzzzzzzzz</html>",
+                req.url
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn register_error_text_never_echoes_the_token_from_an_error_page() {
+        const TOKEN: &str = "short-tkn";
+        let tmp = tempfile::tempdir().unwrap();
+        let payload = write(tmp.path(), "p.json", r#"{"uuid":"abc"}"#);
+        for status in [502u16, 200] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(EchoPage(status))
+                .mount(&server)
+                .await;
+            let msg = register(
+                &http::build_client().unwrap(),
+                RetryPolicy::none(),
+                &server.uri(),
+                TOKEN,
+                &payload,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(msg.contains("gateway error"), "{msg}");
+            for leak in [TOKEN, "zzzzzzzzzz"] {
+                assert!(!msg.contains(leak), "status {status}: {leak} leaked: {msg}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_error_message_never_echoes_the_token() {
+        const TOKEN: &str = "short-tkn";
+        let tmp = tempfile::tempdir().unwrap();
+        let payload = write(tmp.path(), "p.json", r#"{"uuid":"abc"}"#);
+        struct JsonErr;
+        impl wiremock::Respond for JsonErr {
+            fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+                let err = serde_json::json!({
+                    "type": "WafBlocked",
+                    "message": format!("blocked POST {}\nsecond line", req.url)
+                });
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "ok": false, "error": err, "result": { "error": err } }),
+                )
+            }
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(JsonErr)
+            .mount(&server)
+            .await;
+        let msg = register(
+            &http::build_client().unwrap(),
+            RetryPolicy::none(),
+            &server.uri(),
+            TOKEN,
+            &payload,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            msg.contains("WafBlocked") && msg.contains("blocked POST"),
+            "{msg}"
+        );
+        assert!(!msg.contains(TOKEN) && !msg.contains('\n'), "{msg}");
     }
 }

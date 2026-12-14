@@ -27,6 +27,7 @@ use sha1::{Digest, Sha1};
 use crate::error::{Error, Result};
 use crate::upload::build_info;
 use crate::upload::http::{self, RetryPolicy};
+use crate::upload::redact;
 
 /// 64 KiB streaming buffer for hashing — keeps memory bounded regardless of
 /// artefact size.
@@ -132,14 +133,13 @@ async fn get_chunk_options(
     let resp =
         http::send_with_retry(policy, "chunk-options GET", true, || client.get(&url)).await?;
     let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| Error::UploadTransport(format!("reading chunk-options: {e}")))?;
+    let text = resp.text().await.map_err(|e| {
+        Error::UploadTransport(format!("reading chunk-options: {}", e.without_url()))
+    })?;
     if !status.is_success() {
         return Err(Error::UploadServer {
             status: status.as_u16(),
-            message: http::truncate_for_log(&text, 512),
+            message: redact::body_preview(&text, 512, &[app_token]),
         });
     }
     let value: Value = serde_json::from_str(&text).map_err(|e| Error::UploadServer {
@@ -231,14 +231,13 @@ async fn check_chunks(
     })
     .await?;
     let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| Error::UploadTransport(format!("reading chunks/check: {e}")))?;
+    let text = resp.text().await.map_err(|e| {
+        Error::UploadTransport(format!("reading chunks/check: {}", e.without_url()))
+    })?;
     if !status.is_success() {
         return Err(Error::UploadServer {
             status: status.as_u16(),
-            message: http::truncate_for_log(&text, 512),
+            message: redact::body_preview(&text, 512, &[app_token]),
         });
     }
     let value: Value = serde_json::from_str(&text).map_err(|e| Error::UploadServer {
@@ -344,14 +343,13 @@ async fn submit_chunked(
     })
     .await?;
     let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| Error::UploadTransport(format!("reading /builds/chunked: {e}")))?;
+    let text = resp.text().await.map_err(|e| {
+        Error::UploadTransport(format!("reading /builds/chunked: {}", e.without_url()))
+    })?;
     if !status.is_success() {
         return Err(Error::UploadServer {
             status: status.as_u16(),
-            message: http::truncate_for_log(&text, 512),
+            message: redact::body_preview(&text, 512, &[app_token]),
         });
     }
     let value: Value = serde_json::from_str(&text).map_err(|e| Error::UploadServer {
@@ -612,5 +610,52 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, Error::UploadServer { .. }), "got: {err:?}");
+    }
+
+    #[tokio::test]
+    async fn chunk_endpoint_errors_never_echo_the_token_from_an_error_page() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        struct Echo;
+        impl wiremock::Respond for Echo {
+            fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+                ResponseTemplate::new(502).set_body_string(format!(
+                    "<html>gateway error for {} api_key=zzzzzzzzzz</html>",
+                    req.url
+                ))
+            }
+        }
+        const TOKEN: &str = "short-tkn";
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(Echo)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(Echo)
+            .mount(&server)
+            .await;
+        let client = http::build_client().unwrap();
+        let policy = RetryPolicy::none();
+        let ep = server.uri();
+        let errors = [
+            get_chunk_options(&client, policy, &ep, TOKEN)
+                .await
+                .err()
+                .expect("502 is an error"),
+            check_chunks(&client, policy, &ep, TOKEN, &["h".to_string()])
+                .await
+                .unwrap_err(),
+            submit_chunked(&client, policy, &ep, TOKEN, &Map::new(), &["h".to_string()])
+                .await
+                .unwrap_err(),
+        ];
+        for e in errors {
+            let msg = e.to_string();
+            assert!(msg.contains("gateway error"), "{msg}");
+            for leak in [TOKEN, "zzzzzzzzzz"] {
+                assert!(!msg.contains(leak), "{leak} leaked: {msg}");
+            }
+        }
     }
 }
