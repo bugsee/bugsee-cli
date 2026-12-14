@@ -57,13 +57,15 @@ static LONG_TOKEN: LazyLock<Regex> =
 ///
 /// `secrets` are exact values the caller knows (the app token); they are masked wherever they
 /// appear, whatever shape they have. Beyond that the text is scrubbed by shape: the token segment
-/// of an `/apps/<token>/` path, every query string / fragment, `key=value` pairs that name a
+/// of an `/apps/<token>/` path, every query string, `key=value` pairs that name a
 /// credential, and long token-like runs. Redaction runs BEFORE truncation so a secret cut in half
 /// by the limit cannot slip through as an unrecognisable prefix.
 pub fn body_preview(text: &str, max: usize, secrets: &[&str]) -> String {
     let mut s = text.to_string();
     for secret in secrets.iter().filter(|s| !s.is_empty()) {
-        s = s.replace(secret, MASK);
+        // Case-insensitive: a server may echo the token in another letter case.
+        let re = Regex::new(&format!("(?i){}", regex::escape(secret))).expect("escaped literal");
+        s = re.replace_all(&s, MASK).into_owned();
     }
     let s = APP_SEGMENT.replace_all(&s, format!("${{1}}{MASK}").as_str());
     let s = QUERY.replace_all(&s, format!("?{MASK}").as_str());
@@ -129,6 +131,16 @@ mod tests {
     fn a_known_secret_is_masked_whatever_its_shape() {
         let out = body_preview("denied for key abc in project abc", 100, &["abc"]);
         assert_eq!(out, "denied for key REDACTED in project REDACTED");
+    }
+
+    #[test]
+    fn a_known_secret_is_masked_in_any_letter_case() {
+        let out = body_preview(
+            "Application 7F3A9C1E-55B2-4D0E-9A41-0C8E2B6D1F37 unknown",
+            200,
+            &[TOKEN],
+        );
+        assert_eq!(out, "Application REDACTED unknown");
     }
 
     #[test]

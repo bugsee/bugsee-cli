@@ -255,7 +255,9 @@ pub async fn register(
         serde_json::from_str(&body_text).map_err(|e| Error::UploadServer {
             status: status.as_u16(),
             message: format!(
-                "response body was not valid JSON: {e} — body preview: {}",
+                "response body was not valid JSON: {} — body preview: {}",
+                // serde quotes the offending string value in a type error: redact it too.
+                redact::body_preview(&e.to_string(), 200, &[app_token]),
                 redact::body_preview(&body_text, 200, &[app_token]),
             ),
         })?;
@@ -1145,5 +1147,26 @@ mod tests {
             "{msg}"
         );
         assert!(!msg.contains(TOKEN) && !msg.contains('\n'), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn a_typed_parse_error_never_echoes_the_token() {
+        const TOKEN: &str = "TKN";
+        let (server, client) = post_replying(serde_json::json!({
+            "code": format!("denied: PUT https://x/v2/apps/{TOKEN}/symbols?api_key=hunter2hunter2")
+        }))
+        .await;
+        let msg = register(
+            &client,
+            RetryPolicy::none(),
+            &server.uri(),
+            TOKEN,
+            &elf_metadata(None, None),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(msg.contains("invalid type"), "premise: {msg}");
+        assert!(!msg.contains(TOKEN) && !msg.contains("hunter2"), "{msg}");
     }
 }
