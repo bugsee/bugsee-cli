@@ -6,6 +6,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+- **Response bodies and request URLs no longer leak the app token, API keys or presigned query strings (#137).**
+  The `xcode post-action` size-check skip notice used to carry a 200-character preview of the baseline
+  response body; a proxy or captive-portal error page that echoes the request URL
+  (`/v2/apps/<token>/builds/baseline?...`) put the app token on stderr, where CI logs keep it. The notice now
+  names only the status and a reason class (non-2xx or error response, unparseable response, unreachable).
+  Every other place that showed server text -- registration, chunk-options, chunk-check, chunked-submit and
+  symbol-metadata errors, including those in `upload ... --json` output -- now runs it through one redactor
+  (the `/apps/<token>` segment, any query string or fragment, `key=value` credential pairs, long token-like
+  runs and the known app token are masked; a server-supplied error `type`/`message` too, and the text is flattened to one line before it is truncated), and
+  the HTTP-client error text no longer carries the request URL. Storage-PUT error handling from #136 is unchanged.
+
 ### Fixed
 - **`xcode post-action` size check: an unusable baseline is a skip with a notice (#133).** When the baseline
   lookup cannot be used (an unparseable or `build`-less response body, a non-2xx answer, an unreachable

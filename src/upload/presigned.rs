@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::upload::http::{self, RetryPolicy};
+use crate::upload::redact;
 
 /// Server-side already-exists sentinel: `DuplicateSymbolsFoundError`, whose
 /// code is the symbol-error offset 16000 + 4 (appserver `errors/symbol`).
@@ -236,15 +237,17 @@ pub async fn register(
     .await?;
 
     let status = post_resp.status();
-    let body_text = post_resp
-        .text()
-        .await
-        .map_err(|e| Error::UploadTransport(format!("reading metadata response body: {e}")))?;
+    let body_text = post_resp.text().await.map_err(|e| {
+        Error::UploadTransport(format!(
+            "reading metadata response body: {}",
+            e.without_url()
+        ))
+    })?;
 
     if !status.is_success() {
         return Err(Error::UploadServer {
             status: status.as_u16(),
-            message: http::truncate_for_log(&body_text, 512),
+            message: redact::body_preview(&body_text, 512, &[app_token]),
         });
     }
 
@@ -252,8 +255,10 @@ pub async fn register(
         serde_json::from_str(&body_text).map_err(|e| Error::UploadServer {
             status: status.as_u16(),
             message: format!(
-                "response body was not valid JSON: {e} — body preview: {}",
-                http::truncate_for_log(&body_text, 200),
+                "response body was not valid JSON: {} — body preview: {}",
+                // serde quotes the offending string value in a type error: redact it too.
+                redact::body_preview(&e.to_string(), 200, &[app_token]),
+                redact::body_preview(&body_text, 200, &[app_token]),
             ),
         })?;
 
@@ -279,7 +284,11 @@ pub async fn register(
                 }
                 return Err(Error::UploadServer {
                     status: status.as_u16(),
-                    message: format!("server returned error: type={kind} message={msg}"),
+                    message: format!(
+                        "server returned error: type={} message={}",
+                        redact::body_preview(kind, 64, &[app_token]),
+                        redact::body_preview(&msg, 512, &[app_token])
+                    ),
                 });
             }
             return Err(Error::UploadServer {
@@ -1064,5 +1073,100 @@ mod tests {
             }
             other => panic!("expected Proceed, got {other:?}"),
         }
+    }
+
+    /// A proxy page echoing the request URL and a credential, answering with `status`.
+    struct EchoPage(u16);
+    impl wiremock::Respond for EchoPage {
+        fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+            ResponseTemplate::new(self.0).set_body_string(format!(
+                "<html>gateway error for {} api_key=zzzzzzzzzz</html>",
+                req.url
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn register_error_text_never_echoes_the_token_from_an_error_page() {
+        const TOKEN: &str = "short-tkn";
+        for status in [502u16, 200] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(EchoPage(status))
+                .mount(&server)
+                .await;
+            let msg = register(
+                &http::build_client().unwrap(),
+                RetryPolicy::none(),
+                &server.uri(),
+                TOKEN,
+                &elf_metadata(None, None),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(msg.contains("gateway error"), "{msg}");
+            for leak in [TOKEN, "zzzzzzzzzz"] {
+                assert!(!msg.contains(leak), "status {status}: {leak} leaked: {msg}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_error_message_never_echoes_the_token() {
+        const TOKEN: &str = "short-tkn";
+        struct JsonErr;
+        impl wiremock::Respond for JsonErr {
+            fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+                let err = serde_json::json!({
+                    "type": "WafBlocked",
+                    "message": format!("blocked POST {}\nsecond line", req.url)
+                });
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "ok": false, "error": err, "result": { "error": err } }),
+                )
+            }
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(JsonErr)
+            .mount(&server)
+            .await;
+        let msg = register(
+            &http::build_client().unwrap(),
+            RetryPolicy::none(),
+            &server.uri(),
+            TOKEN,
+            &elf_metadata(None, None),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            msg.contains("WafBlocked") && msg.contains("blocked POST"),
+            "{msg}"
+        );
+        assert!(!msg.contains(TOKEN) && !msg.contains('\n'), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn a_typed_parse_error_never_echoes_the_token() {
+        const TOKEN: &str = "TKN";
+        let (server, client) = post_replying(serde_json::json!({
+            "code": format!("denied: PUT https://x/v2/apps/{TOKEN}/symbols?api_key=hunter2hunter2")
+        }))
+        .await;
+        let msg = register(
+            &client,
+            RetryPolicy::none(),
+            &server.uri(),
+            TOKEN,
+            &elf_metadata(None, None),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(msg.contains("invalid type"), "premise: {msg}");
+        assert!(!msg.contains(TOKEN) && !msg.contains("hunter2"), "{msg}");
     }
 }

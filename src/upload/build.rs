@@ -23,6 +23,7 @@ use serde_json::{Map, Value};
 use crate::compress::{self, Strategy, ZipEntry};
 use crate::error::{Error, Result};
 use crate::upload::http::{self, RetryPolicy};
+use crate::upload::redact;
 use crate::upload::{build_info, chunked};
 
 /// Outcome of a build upload.
@@ -531,14 +532,16 @@ async fn register_single(
     .await?;
 
     let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| Error::UploadTransport(format!("reading registration response: {e}")))?;
+    let text = resp.text().await.map_err(|e| {
+        Error::UploadTransport(format!(
+            "reading registration response: {}",
+            e.without_url()
+        ))
+    })?;
     if !status.is_success() {
         return Err(Error::UploadServer {
             status: status.as_u16(),
-            message: http::truncate_for_log(&text, 512),
+            message: redact::body_preview(&text, 512, &[app_token]),
         });
     }
 
@@ -546,7 +549,7 @@ async fn register_single(
         status: status.as_u16(),
         message: format!(
             "registration response was not valid JSON: {e} — body preview: {}",
-            http::truncate_for_log(&text, 200)
+            redact::body_preview(&text, 200, &[app_token])
         ),
     })?;
     // Tolerate the v2 `{ ok, result: {...} }` envelope and the flat shape.
@@ -584,7 +587,11 @@ async fn register_single(
             let msg = payload.message.unwrap_or_else(|| "(no message)".into());
             return Err(Error::UploadServer {
                 status: status.as_u16(),
-                message: format!("server returned error: type={kind} message={msg}"),
+                message: format!(
+                    "server returned error: type={} message={}",
+                    redact::body_preview(kind, 64, &[app_token]),
+                    redact::body_preview(&msg, 512, &[app_token])
+                ),
             });
         }
     }

@@ -480,3 +480,61 @@ async fn upload_build_json_prints_the_object_when_registration_signs_no_artefact
     assert_eq!(v["build_id"], "b-noep");
     assert!(v["error"].as_str().unwrap().contains("no artefact"), "{v}");
 }
+
+/// A failed registration whose answer is a proxy page echoing the request URL: the app token must not
+/// reach stdout (`--json`) or stderr, at the most verbose log level included.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_echoing_registration_error_page_never_leaks_the_app_token() {
+    const TOKEN: &str = "7f3a9c1e-55b2-4d0e-9a41-0c8e2b6d1f37";
+    struct Echo;
+    impl wiremock::Respond for Echo {
+        fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+            ResponseTemplate::new(502).set_body_string(format!(
+                "<html><body>proxy error for {} (Authorization: Bearer {TOKEN})</body></html>",
+                req.url
+            ))
+        }
+    }
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(Echo)
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = write(tmp.path(), "p.json", r#"{"uuid":"abc"}"#);
+    let artifact = write(tmp.path(), "app.apk", "bytes");
+    let uri = server.uri();
+    let out = tokio::task::spawn_blocking(move || {
+        cli()
+            .env("RUST_LOG", "trace")
+            .args([
+                "--app-token",
+                TOKEN,
+                "--endpoint",
+                &uri,
+                "upload",
+                "build",
+                "--payload-json",
+                &payload,
+                "--artifact",
+                &artifact,
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.status.code(), Some(30), "{out:?}");
+    assert!(
+        out.stdout.is_empty(),
+        "a failure before registration prints no JSON: {out:?}"
+    );
+    let all = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!all.contains(TOKEN), "app token leaked: {all}");
+    assert!(all.contains("502"), "the status is still reported: {all}");
+}

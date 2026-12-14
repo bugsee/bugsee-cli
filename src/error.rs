@@ -51,8 +51,11 @@ pub enum Error {
     Io(#[from] std::io::Error),
 
     /// HTTP-client passthrough. Classified as `UploadTransport`.
+    ///
+    /// Deliberately NOT `#[from]`/`#[source]`: a reqwest error carries the request URL (app token,
+    /// presigned query) and `main` prints the whole source chain. The URL is stripped on conversion.
     #[error("HTTP error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
 
     /// A deliberate build gate failed (size-check threshold crossed). The
     /// `message` is already the user-facing gate line (it carries its own
@@ -60,6 +63,12 @@ pub enum Error {
     /// which Xcode surfaces in the build log + Report navigator.
     #[error("{0}")]
     SizeCheckFailed(String),
+}
+
+impl From<reqwest::Error> for Error {
+    fn from(e: reqwest::Error) -> Self {
+        Error::Http(e.without_url())
+    }
 }
 
 impl Error {

@@ -24,3 +24,4 @@ pub mod build_info;
 pub mod chunked;
 pub mod http;
 pub mod presigned;
+pub mod redact;
