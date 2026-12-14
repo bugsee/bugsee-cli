@@ -21,8 +21,9 @@ static APP_SEGMENT: LazyLock<Regex> = LazyLock::new(|| {
 /// A query string or fragment: from `?`/`#` to the end of the URL-ish run. Covers presigned
 /// signatures, `X-Amz-*`, `api_key=...` and anything else a URL carries after the path. Runs of
 /// `&amp;` (HTML-escaped separators) stay inside the match.
-static QUERY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"[?][^\s"'<>\\]*[=][^\s"'<>\\]*"#).expect("static regex"));
+static QUERY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"[?](?:[^\s"'<>\\]|\\u0026)*[=](?:[^\s"'<>\\]|\\u0026)*"#).expect("static regex")
+});
 
 /// A key-value pair naming a credential (`api_key: abc`, `"token":"abc"`, `Authorization: Bearer abc`).
 static CREDENTIAL_PAIR: LazyLock<Regex> = LazyLock::new(|| {
@@ -62,7 +63,8 @@ static LONG_TOKEN: LazyLock<Regex> =
 /// by the limit cannot slip through as an unrecognisable prefix.
 pub fn body_preview(text: &str, max: usize, secrets: &[&str]) -> String {
     let mut s = text.to_string();
-    for secret in secrets.iter().filter(|s| !s.is_empty()) {
+    // Trimmed: the URL parser drops stray whitespace from a token, so the server echoes it bare.
+    for secret in secrets.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
         // Case-insensitive: a server may echo the token in another letter case.
         let re = Regex::new(&format!("(?i){}", regex::escape(secret))).expect("escaped literal");
         s = re.replace_all(&s, MASK).into_owned();
@@ -141,6 +143,26 @@ mod tests {
             &[TOKEN],
         );
         assert_eq!(out, "Application REDACTED unknown");
+    }
+
+    #[test]
+    fn a_secret_with_stray_whitespace_is_still_masked() {
+        let out = body_preview(
+            &format!("unknown app {TOKEN}"),
+            200,
+            &[&format!("{TOKEN}\r\n")],
+        );
+        assert_eq!(out, "unknown app REDACTED");
+    }
+
+    #[test]
+    fn a_json_escaped_ampersand_does_not_end_the_query() {
+        let out = body_preview(
+            r#"{"url":"https:\/\/b.example\/k?AWSAccessKeyId=AKIA1\u0026Expires=17\u0026sig=AbCd"}"#,
+            300,
+            &[],
+        );
+        assert!(!out.contains("sig=") && !out.contains("Expires"), "{out}");
     }
 
     #[test]
