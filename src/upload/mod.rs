@@ -25,3 +25,4 @@ pub mod chunked;
 pub mod http;
 pub mod presigned;
 pub mod redact;
+pub mod tls;

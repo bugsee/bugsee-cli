@@ -60,6 +60,9 @@ fn run() {
         }
     };
 
+    // Resolve SSL_CERT_FILE / SSL_CERT_DIR while still single-threaded (see upload::tls).
+    upload::tls::prepare_process_env();
+
     // Detach into the background BEFORE any thread/runtime exists. Only
     // `xcode post-action` (without --force-foreground) and `xcode upload-dsyms`
     // in background mode daemonize; on success

@@ -520,7 +520,7 @@ fn write_last_check(now: u64) {
 }
 
 async fn fetch_text(url: &str) -> anyhow::Result<String> {
-    let client = reqwest::Client::builder()
+    let client = crate::upload::tls::with_extra_roots(reqwest::Client::builder())
         .connect_timeout(std::time::Duration::from_secs(30))
         .build()?;
     crate::upload::http::mark_request_sent();
@@ -540,7 +540,7 @@ async fn fetch_text(url: &str) -> anyhow::Result<String> {
 /// is unit-testable against a mock server without clobbering the test binary.
 async fn install(base: &str, version: &str, triple: &str, dest: &Path) -> anyhow::Result<PathBuf> {
     let (art_url, sha_url) = artifact_urls(base, version, triple);
-    let client = reqwest::Client::builder()
+    let client = crate::upload::tls::with_extra_roots(reqwest::Client::builder())
         .connect_timeout(std::time::Duration::from_secs(30))
         .build()?;
 
