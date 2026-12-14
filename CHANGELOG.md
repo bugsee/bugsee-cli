@@ -38,6 +38,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--exclude-uuid`.
 
 ### Added
+- **Custom CA bundles: the OS trust store and `SSL_CERT_FILE` / `SSL_CERT_DIR` (#127).** The shared HTTP
+  client trusted only the bundled webpki roots, so every call failed behind a TLS-intercepting corporate
+  proxy. It now also trusts, on top of the bundled roots, the PEM certificates named by
+  `SSL_CERT_FILE` / `SSL_CERT_DIR` when they yield at least one usable certificate, and the OS trust store otherwise (the
+  variables replace the OS store, not the bundled roots; a stale or empty value falls back to the OS store). `update` now uses the same TLS trust
+  configuration. An unreadable or invalid CA file, directory or certificate logs a warning (once per run) naming
+  the path and the CLI continues with the remaining roots. No OpenSSL or native-tls dependency: the OS store is read through
+  `rustls-native-certs` (Keychain, schannel, openssl-probe path discovery).
 - **`upload build --json`: a stable machine-readable outcome (#110).** Prints one JSON object on stdout:
   `{"build_registered", "build_id", "sidecar_failures":[{"sidecar","reason"}], "dry_run"}`. A build-info
   sidecar (deps/timings) failure after a successful registration still exits 0 (the build IS registered)

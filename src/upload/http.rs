@@ -126,7 +126,7 @@ pub fn test_panic_in_blocking() {}
 
 /// Build the shared reqwest client for the upload subcommands.
 pub fn build_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+    crate::upload::tls::with_extra_roots(reqwest::Client::builder())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .user_agent(concat!("bugsee-cli/", env!("CARGO_PKG_VERSION")))

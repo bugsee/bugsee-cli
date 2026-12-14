@@ -597,6 +597,21 @@ The fallback rule: codes ≤ 2 mean the CLI never got a fair chance to run; code
 
 Note: the metadata subcommands return exit **0** even when no useful result is found. The JSON emitters (`vcs-metadata`, `ios-deps collect`, `build-env read-plist`, `dsym *`) signal "no result" through the JSON shape (empty list / empty object / specific field absence), so Python integrators can use `check=False` + `json.loads(stdout)` without branching on returncode. `build-env xcode-version` and `build-env machine-label` print **plain text**, not JSON — an empty line when unresolved — so read their stdout as a string; `json.loads` fails on a successful `16.2.0`.
 
+## Proxies and TLS
+
+Every network call (uploads, `build` subcommands, `update`) uses the same proxy and TLS trust configuration.
+
+- **Proxy:** `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` are honoured.
+- **Trusted CAs:** the bundled Mozilla roots always stay trusted. On top of them the CLI trusts either
+  (a) the PEM certificates named by `SSL_CERT_FILE` (one bundle file) and/or `SSL_CERT_DIR` (a `:`-separated
+  list on Unix, `;` on Windows, of directories of PEM files), when they yield at least one usable
+  certificate, or (b) otherwise the operating system's trust store (macOS Keychain, Windows certificate
+  store, the system bundle on Linux). So the variables replace the OS store rather than add to it; to trust
+  the OS store plus an extra CA, install that CA in the OS store. An unset, empty, stale or unusable value
+  warns (if non-empty) and falls back to the OS store. A certificate file larger than 16 MiB is rejected with a warning.
+- **Bad CA files:** a file or directory that is missing, unreadable, or not valid PEM, or a directory with no PEM certificates, a damaged PEM block, or a certificate that cannot be used as a trust anchor, is reported as a
+  `warn` log line naming the path (once per run), and the CLI continues with the remaining roots.
+
 ## Telemetry header
 
 Every metadata `POST` sets `X-Bugsee-Uploader: cli`. The in-language fallback uploaders are meant to send a different value of the same header so the backend can count CLI-vs-fallback usage without touching customer code. The header is **not** added to the presigned S3 `PUT` — that signature is bound to a specific header set, and S3 would reject extras with `SignatureDoesNotMatch`.
