@@ -10,9 +10,15 @@
 //! - **Root.** A root that cannot be listed is an error, never an empty scan:
 //!   nothing was looked at, so nothing can be called empty (and `--allow-empty`
 //!   must not turn it into a green build).
-//! - **Symlinks.** Never followed while walking, so a walk stays under its
-//!   root and cannot loop. A symlink to a FILE is a candidate and is read
-//!   through; a symlink to a directory is not descended.
+//! - **Symlinks.** Never followed while walking, so a walk cannot loop or
+//!   wander: a symlink to a directory is not descended. A symlink to a FILE is
+//!   a candidate and is read through, but [`files`] by default only when the
+//!   file is inside the root ([`Links::WithinRoot`]; a link out of it is skipped
+//!   with a warning): a build directory is not trusted to say what the CLI
+//!   reads, and a `mapping.txt -> /etc/secret` in a checkout must not be
+//!   uploaded. Types that always read links wherever they point (`elf`, via
+//!   [`walk`], and `il2cpp-linemap`) say so explicitly ([`Links::Anywhere`]).
+//!   The same file reached by two names counts once ([`dedup_same_file`]).
 //! - **Order.** Sorted by file name at every level, so a batch is processed in
 //!   the same order on every run and platform.
 //! - **Errors below the root** follow the caller's [`OnError`]: `Fail` when a
@@ -72,34 +78,73 @@ pub fn walk(
         }))
 }
 
+/// Which symlinks to files [`files`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Links {
+    /// Only a link whose target is inside the (canonical) root; any other is
+    /// skipped with a warning naming it.
+    WithinRoot,
+    /// Any link that resolves to a file, wherever it points.
+    Anywhere,
+}
+
 /// The regular files under `root`, plus symlinks that resolve to a file (a
-/// dangling link or a link to a directory is not a file). See [`walk`].
+/// dangling link or a link to a directory is not a file), per `links`. See
+/// [`walk`].
 pub fn files(
     root: &Path,
     on_error: OnError,
+    links: Links,
 ) -> std::io::Result<impl Iterator<Item = std::io::Result<DirEntry>>> {
-    Ok(walk(root, on_error)?.filter(|entry| entry.as_ref().map_or(true, is_file_like)))
+    let canonical_root = match links {
+        Links::WithinRoot => Some(std::fs::canonicalize(root)?),
+        Links::Anywhere => None,
+    };
+    Ok(walk(root, on_error)?.filter(move |entry| {
+        let Ok(entry) = entry else { return true };
+        if !is_file_like(entry) {
+            return false;
+        }
+        if !entry.file_type().is_symlink() {
+            return true;
+        }
+        let Some(canonical_root) = &canonical_root else {
+            return true;
+        };
+        let target = std::fs::canonicalize(entry.path());
+        if target.as_ref().is_ok_and(|t| t.starts_with(canonical_root)) {
+            return true;
+        }
+        tracing::warn!(
+            link = %entry.path().display(),
+            target = ?target.ok(),
+            "skipping a symlink that points outside the scanned directory"
+        );
+        false
+    }))
 }
 
 /// Drop candidates that are the same file reached twice, e.g. `app.js.map` and
 /// an `app.latest.js.map` symlink to it, possibly under two different roots.
 /// Uploading both would register one identity twice (concurrently, for source
-/// maps). Of two paths to one file the real one is kept over a link; otherwise
-/// the first, so the order is stable. Run on the (small) set of candidates a
-/// caller kept across ALL its roots, not on every file seen.
-pub fn dedup_same_file<T>(items: Vec<T>, path: impl Fn(&T) -> &Path) -> Vec<T> {
+/// maps). Of the paths to one file the winner is an `explicit` one (named by
+/// the caller, so never swapped for a walked path), then a real file over a
+/// link, then the first; the order of the survivors is kept. Run on the (small)
+/// set of candidates a caller kept across ALL its roots, not on every file seen.
+pub fn dedup_same_file<T>(
+    items: Vec<T>,
+    path: impl Fn(&T) -> &Path,
+    explicit: impl Fn(&T) -> bool,
+) -> Vec<T> {
     let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
-    if !items.iter().any(|t| is_link(path(t))) {
-        // No link, nothing is reachable twice under another name. (The same path given twice
-        // is the caller's own `seen` set's business.)
-        return items;
-    }
+    // Lower wins; ties go to the earlier item.
+    let rank = |t: &T| (!explicit(t), is_link(path(t)));
     let mut best: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
     for (i, t) in items.iter().enumerate() {
         let p = path(t);
         let key = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         match best.get(&key) {
-            Some(&j) if !(is_link(path(&items[j])) && !is_link(p)) => {}
+            Some(&j) if rank(&items[j]) <= rank(t) => {}
             _ => {
                 best.insert(key, i);
             }
@@ -192,7 +237,7 @@ mod tests {
         assert_eq!(
             rel(
                 tmp.path(),
-                files(tmp.path(), OnError::Fail)
+                files(tmp.path(), OnError::Fail, Links::WithinRoot)
                     .unwrap()
                     .map(Result::unwrap)
                     .collect()
@@ -213,7 +258,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn file_symlinks_are_read_and_directory_symlinks_are_not_descended() {
+    fn file_symlinks_are_read_only_within_the_root_and_directory_symlinks_are_not_descended() {
         use std::os::unix::fs::symlink;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("root");
@@ -222,18 +267,32 @@ mod tests {
         symlink(root.join("real/a.txt"), root.join("link.txt")).unwrap();
         symlink(tmp.path().join("outside"), root.join("linkdir")).unwrap();
         symlink(tmp.path().join("nowhere"), root.join("dangling.txt")).unwrap();
+        // A link to a file OUTSIDE the root: read only when the caller says so.
+        symlink(
+            tmp.path().join("outside/escaped.txt"),
+            root.join("escape.txt"),
+        )
+        .unwrap();
         // A loop back to the root must not hang the walk.
         symlink(&root, root.join("real/loop")).unwrap();
 
         assert_eq!(
             rel(
                 &root,
-                files(&root, OnError::Fail)
+                files(&root, OnError::Fail, Links::WithinRoot)
                     .unwrap()
                     .map(Result::unwrap)
                     .collect()
             ),
             ["link.txt", "real/a.txt"]
+        );
+        let anywhere: Vec<_> = files(&root, OnError::Fail, Links::Anywhere)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rel(&root, anywhere),
+            ["escape.txt", "link.txt", "real/a.txt"]
         );
         // `walk` keeps links as links, so a caller can decide for itself.
         let all = rel(
@@ -262,12 +321,14 @@ mod tests {
             return; // permissions do not bite (running as root)
         }
 
-        let warned = files(&root, OnError::Warn).unwrap();
+        let warned = files(&root, OnError::Warn, Links::WithinRoot).unwrap();
         assert_eq!(
             rel(&root, warned.map(Result::unwrap).collect()),
             ["ok/a.txt"]
         );
-        assert!(files(&root, OnError::Fail).unwrap().any(|e| e.is_err()));
+        assert!(files(&root, OnError::Fail, Links::WithinRoot)
+            .unwrap()
+            .any(|e| e.is_err()));
 
         lock(&root, 0o000);
         for on_error in [OnError::Fail, OnError::Warn] {
@@ -294,8 +355,16 @@ mod tests {
         let out = dedup_same_file(
             vec![p("linked/a.map"), p("other/b.map"), p("real/a.map")],
             |p| p.as_path(),
+            |_| false,
         );
         assert_eq!(out, vec![p("other/b.map"), p("real/a.map")]);
+        // A path the caller named is never swapped for another name of the same file.
+        let named = dedup_same_file(
+            vec![(p("linked/a.map"), true), (p("real/a.map"), false)],
+            |(p, _)| p.as_path(),
+            |(_, e)| *e,
+        );
+        assert_eq!(named, vec![(p("linked/a.map"), true)]);
     }
 
     #[test]

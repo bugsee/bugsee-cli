@@ -24,7 +24,7 @@ use crate::compress::{self, Strategy, ZipEntry};
 use crate::error::{input_invalid, input_not_found, Error};
 use crate::symbols::dotnet::{self, Assembly, Metadata};
 use crate::symbols::dotnet_bmf::{self, Pairing};
-use crate::symbols::scan::{self, OnError};
+use crate::symbols::scan::{self, Links, OnError};
 use crate::symbols::{elf, mapped};
 use crate::upload::http::{self, RetryPolicy};
 use crate::upload::presigned;
@@ -93,7 +93,7 @@ pub fn discover(paths: &[PathBuf], shipped_dir: Option<&Path>) -> anyhow::Result
         if path.is_dir() {
             // Fail on ANY unreadable entry: a skipped subtree would silently drop assemblies from
             // the batch, and the build would go green with their line numbers missing.
-            let entries = scan::files(path, OnError::Fail)
+            let entries = scan::files(path, OnError::Fail, Links::WithinRoot)
                 .map_err(|e| input_not_found(format!("cannot read {}: {e}", path.display())))?;
             for entry in entries {
                 let entry = entry
