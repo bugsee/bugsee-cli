@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 mod common;
 
 const NOT_FOUND: i32 = 10;
+#[cfg(unix)]
 const INVALID: i32 = 11;
 const CONFIG: i32 = 20;
 
