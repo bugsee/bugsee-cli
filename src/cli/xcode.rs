@@ -1519,7 +1519,7 @@ async fn upload_dsyms_strict(
     }
 
     let candidates =
-        debug_files::discover_dsyms(std::slice::from_ref(&folder), &ExtraSuffixes::default());
+        debug_files::discover_dsyms(std::slice::from_ref(&folder), &ExtraSuffixes::default())?;
 
     // A `*.dSYM` we can see but discovery rejected was almost certainly
     // unreadable rather than malformed: `is_dsym_bundle` tests

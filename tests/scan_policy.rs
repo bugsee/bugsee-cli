@@ -182,8 +182,7 @@ fn allow_empty_does_not_swallow_an_unreadable_root() {
         return;
     };
     let out = upload("sourcemaps", &[], &["--allow-empty"], &dir);
-    // CURRENT behaviour, pinned before the shared scanner lands: the unreadable root reads as an
-    // empty walk, and `--allow-empty` makes that a success.
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(code(&out), NOT_FOUND, "{}", stderr(&out));
+    assert!(stderr(&out).contains("cannot read"), "{}", stderr(&out));
     unlock(&dir);
 }

@@ -13,6 +13,8 @@
 //!     target's symbols are a `.dSYM`, a `.pdb`, or the ELF itself depending on
 //!     the triple, so this classifies by container magic (not host OS) and
 //!     diagnoses the build settings that silently produce unusable symbols
+//!   - `scan`        — the shared directory scanner (symlink / order / unreadable-root
+//!     policy) and the empty-input policy for every type that takes a directory
 //!   - `suffix`      — caller-supplied file-name suffixes (`--extension`)
 //!     that every type above accepts IN ADDITION to its built-in names
 //!   - `bmf`         — Bugsee Mapping File: the managed (.NET / Mono) signature + IL
@@ -35,6 +37,7 @@ pub mod mapped;
 pub mod pdb;
 pub mod proguard;
 pub mod rust;
+pub mod scan;
 pub mod sourcemap;
 pub mod suffix;
 
