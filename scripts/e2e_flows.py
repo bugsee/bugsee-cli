@@ -23,7 +23,13 @@ import tempfile
 import threading
 
 TOKEN = "TKN"
-STATE = {"flow": "none", "port": 0, "cap": "", "duplicate_uuids": set(), "puts": {}}
+STATE = {"flow": "none", "port": 0, "cap": "", "duplicate_uuids": set(), "puts": {},
+         # flow -> how /builds answers (see the handler): default = bundle endpoint only.
+         "builds_mode": {},
+         # PUT target names (the part after /put/) that answer 403, and the Content-Type seen per name.
+         "fail_puts": set(), "put_ctype": {},
+         # stdout of the most recent run(), for flows that pin a `--json` outcome.
+         "last_stdout": ""}
 
 # The server is threaded and the CLI now uploads several source maps at once, so two handler
 # threads can reach the same capture file — and the same `puts` counter — at the same moment.
@@ -102,11 +108,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif p.endswith("/builds"):
             with open(cappath(f"{flow}__builds_post.json"), "wb") as f:
                 f.write(body)
-            self._json({"ok": True, "result": {
+            result = {
                 "build_id": "b-e2e",
                 "endpoint": f"{self._base()}/put/{flow}__artifact",
                 "build_info_upload_endpoint": f"{self._base()}/put/{flow}__buildinfo",
-            }})
+            }
+            # The sidecar endpoints are only signed when the producer asked for them
+            # (`request_*_upload`), exactly like the appserver. `bundle_off` models the server's
+            # build-info bundle kill switch: no bundle endpoint, per-sidecar ones instead.
+            mode = STATE["builds_mode"].get(flow, "bundle")
+            asked = json.loads(body)
+            if mode in ("bundle_and_sidecars", "bundle_off"):
+                if asked.get("request_dependencies_upload"):
+                    result["dependencies_upload_endpoint"] = f"{self._base()}/put/{flow}__deps"
+                if asked.get("request_timings_upload"):
+                    result["timings_upload_endpoint"] = f"{self._base()}/put/{flow}__timings"
+            if mode == "bundle_off":
+                result["build_info_upload_endpoint"] = ""
+            self._json({"ok": True, "result": result})
         else:
             self._json({"ok": False, "error": "unexpected POST " + p}, 404)
 
@@ -116,9 +135,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         name = os.path.basename(self.path.rsplit("/put/", 1)[-1])
         with CAPTURE_LOCK:
             STATE["puts"][STATE["flow"]] = STATE["puts"].get(STATE["flow"], 0) + 1
+            STATE["put_ctype"][name] = self.headers.get("Content-Type")
             with open(cappath(name + ".bin"), "wb") as f:
                 f.write(body)
-        self.send_response(200)
+        # 403, not 5xx: a retriable status would make the CLI back off for real seconds.
+        self.send_response(403 if name in STATE["fail_puts"] else 200)
         self.end_headers()
 
 
@@ -324,11 +345,124 @@ def run(binpath, flow, args, expect_code=0, expect_stderr=None):
     # The CLI writes UTF-8; without an explicit encoding Windows decodes with the ANSI code page and any
     # non-ASCII byte in stderr (the "—" in an error message) no longer matches `expect_stderr`.
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+    STATE["last_stdout"] = r.stdout or ""
     ok = (r.returncode == expect_code) and (expect_stderr is None or expect_stderr in (r.stderr or ""))
     print(f"  [{'PASS' if ok else f'FAIL(rc={r.returncode})'}] {flow}: {' '.join(args[:4])} ...")
     if not ok:
         print("    stderr:", (r.stderr or "").strip()[-800:])
     return ok
+
+
+def sidecar_flows(binpath, fix):
+    """`upload build` with --deps/--timings: the bundle transport, the per-sidecar transport the server
+    falls back to when its build-info bundle kill switch is off, and the failure paths of both. The
+    build is registered once; a sidecar failure never fails the run."""
+    import gzip
+
+    res = {}
+    pj = os.path.join(fix, "payload.json")
+    side = ["--deps", os.path.join(fix, "deps.json"), "--timings", os.path.join(fix, "timings.json"),
+            "--json"]
+    deps_raw = open(os.path.join(fix, "deps.json"), "rb").read()
+    timings_raw = open(os.path.join(fix, "timings.json"), "rb").read()
+
+    def cap(name):
+        path = cappath(name + ".bin")
+        return open(path, "rb").read() if os.path.exists(path) else None
+
+    def outcome():
+        try:
+            return json.loads(STATE["last_stdout"])
+        except ValueError:
+            return None
+
+    def reset(flow, mode, fail=()):
+        STATE["builds_mode"][flow] = mode
+        STATE["fail_puts"] = {f"{flow}__{n}" for n in fail}
+
+    # Bundle on: the server signs the bundle AND the per-sidecar endpoints, only the bundle is used.
+    f = "sidecar_bundle"
+    reset(f, "bundle_and_sidecars")
+    res[f] = run(binpath, f, ["upload", "build", "--payload-json", pj] + side)
+    o = outcome()
+    res[f + "_uses_only_the_bundle"] = (
+        o is not None and o.get("build_registered") is True and o.get("build_id") == "b-e2e"
+        and o.get("sidecar_failures") == []
+        and cap(f + "__buildinfo") is not None
+        and cap(f + "__deps") is None and cap(f + "__timings") is None
+        and STATE["puts"].get(f) == 1)
+    try:
+        posted = json.load(open(cappath(f + "__builds_post.json")))
+        res[f + "_requests_every_sidecar_endpoint"] = (
+            posted.get("request_build_info_upload") is True
+            and posted.get("request_dependencies_upload") is True
+            and posted.get("request_timings_upload") is True)
+    except Exception as e:
+        print("  [FAIL] could not read the registration body:", e)
+        res[f + "_requests_every_sidecar_endpoint"] = False
+
+    # Bundle off: each sidecar is gzipped and PUT to its own endpoint as octet-stream.
+    f = "sidecar_per_sidecar"
+    reset(f, "bundle_off")
+    res[f] = run(binpath, f, ["upload", "build", "--payload-json", pj] + side)
+    o = outcome()
+    try:
+        bodies_ok = (gzip.decompress(cap(f + "__deps")) == deps_raw
+                     and gzip.decompress(cap(f + "__timings")) == timings_raw)
+    except Exception as e:
+        print("  [warn] could not gunzip the per-sidecar bodies:", e)
+        bodies_ok = False
+    res[f + "_puts_gzipped_octet_stream"] = (
+        o is not None and o.get("build_registered") is True and o.get("sidecar_failures") == []
+        and bodies_ok and cap(f + "__buildinfo") is None
+        and STATE["put_ctype"].get(f + "__deps") == "application/octet-stream"
+        and STATE["put_ctype"].get(f + "__timings") == "application/octet-stream"
+        and STATE["puts"].get(f) == 2)
+
+    # Bundle PUT fails: the per-sidecar endpoints signed beside it take over.
+    f = "sidecar_bundle_fails"
+    reset(f, "bundle_and_sidecars", fail=["buildinfo"])
+    res[f] = run(binpath, f, ["upload", "build", "--payload-json", pj] + side)
+    o = outcome()
+    try:
+        fell_back = (gzip.decompress(cap(f + "__deps")) == deps_raw
+                     and gzip.decompress(cap(f + "__timings")) == timings_raw)
+    except Exception as e:
+        print("  [warn] could not gunzip the fallback bodies:", e)
+        fell_back = False
+    # The bundle PUT WAS attempted (and refused) before the two per-sidecar PUTs.
+    res[f + "_falls_back_to_per_sidecar"] = (
+        o is not None and o.get("build_registered") is True and o.get("sidecar_failures") == []
+        and fell_back and cap(f + "__buildinfo") is not None and STATE["puts"].get(f) == 3)
+
+    # A sidecar PUT fails: the build stays registered (exit 0, id printed), the failure is reported
+    # and warned about, and the other sidecar is still delivered.
+    f = "sidecar_one_fails"
+    reset(f, "bundle_off", fail=["deps"])
+    res[f] = run(binpath, f, ["upload", "build", "--payload-json", pj] + side,
+                 expect_stderr="dependencies sidecar upload failed")
+    o = outcome()
+    fails = (o or {}).get("sidecar_failures") or []
+    try:
+        timings_ok = gzip.decompress(cap(f + "__timings") or b"") == timings_raw
+    except Exception as e:
+        print("  [warn] could not gunzip the surviving sidecar:", e)
+        timings_ok = False
+    res[f + "_reports_the_failure"] = (
+        o is not None and o.get("build_registered") is True and o.get("build_id") == "b-e2e"
+        and [x.get("sidecar") for x in fails] == ["dependencies"]
+        and bool(fails[0].get("reason"))
+        and cap(f + "__deps") is not None and timings_ok)
+    # Without --json the build id is the whole of stdout.
+    f = "sidecar_one_fails_plain"
+    reset(f, "bundle_off", fail=["deps"])
+    res[f] = run(binpath, f, ["upload", "build", "--payload-json", pj, "--deps",
+                              os.path.join(fix, "deps.json")])
+    res[f + "_prints_the_build_id"] = STATE["last_stdout"].strip() == "b-e2e"
+    for k in list(STATE["builds_mode"]):
+        del STATE["builds_mode"][k]
+    STATE["fail_puts"] = set()
+    return res
 
 
 # --- Memory regression -------------------------------------------------------------------
@@ -729,6 +863,8 @@ def main():
     except Exception as e:
         print("  [FAIL] could not verify the register-only build:", e)
         results["build_register_only_ships_no_bytes"] = False
+
+    results.update(sidecar_flows(binpath, fix))
 
     print("\n=== MEMORY ===")
     memory_checks(binpath, fix, results)
