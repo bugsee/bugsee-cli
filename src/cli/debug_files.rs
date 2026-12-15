@@ -711,17 +711,19 @@ fn discover_mappings(paths: &[PathBuf], extra: &ExtraSuffixes) -> anyhow::Result
         }
         let entries = scan::files(p, OnError::Warn).map_err(|e| scan::unreadable_root(p, &e))?;
         // `Warn` never yields an `Err`, so `flatten` drops nothing.
-        let matched = entries
-            .flatten()
-            .filter(|entry| {
-                let name = entry.file_name().to_string_lossy();
-                proguard::looks_like_mapping_filename(name.as_ref()) || extra.matches(name.as_ref())
-            })
-            .map(|entry| entry.into_path())
-            .collect();
-        out.extend(scan::dedup_same_file(matched));
+        out.extend(
+            entries
+                .flatten()
+                .filter(|entry| {
+                    let name = entry.file_name().to_string_lossy();
+                    proguard::looks_like_mapping_filename(name.as_ref())
+                        || extra.matches(name.as_ref())
+                })
+                .map(|entry| entry.into_path()),
+        );
     }
-    Ok(out)
+    // Once, across every root: a link under one root may point into another.
+    Ok(scan::dedup_same_file(out, |p| p.as_path()))
 }
 
 /// A source-map upload candidate, and whether the caller named it.
@@ -756,24 +758,21 @@ fn discover_sourcemaps(
         // Sorted by the scanner, so a batch is processed in the same order on every
         // run and platform: a log from one CI run then describes the next one too.
         let entries = scan::files(p, OnError::Warn).map_err(|e| scan::unreadable_root(p, &e))?;
-        let matched = entries
-            .flatten()
-            .filter(|entry| {
-                entry.path().extension().and_then(|e| e.to_str()) == Some("map")
-                    || extra.matches_path(entry.path())
-            })
-            .map(|entry| entry.into_path())
-            .collect();
         out.extend(
-            scan::dedup_same_file(matched)
-                .into_iter()
-                .map(|path| SourcemapCandidate {
-                    path,
+            entries
+                .flatten()
+                .filter(|entry| {
+                    entry.path().extension().and_then(|e| e.to_str()) == Some("map")
+                        || extra.matches_path(entry.path())
+                })
+                .map(|entry| SourcemapCandidate {
+                    path: entry.into_path(),
                     explicit: false,
                 }),
         );
     }
-    Ok(out)
+    // Once, across every root: a link under one root may point into another.
+    Ok(scan::dedup_same_file(out, |c| c.path.as_path()))
 }
 
 /// Find `.pdb` files under `paths`.
@@ -798,7 +797,6 @@ fn discover_pdbs(paths: &[PathBuf], extra: &ExtraSuffixes) -> anyhow::Result<Vec
             continue;
         }
         let entries = scan::files(p, OnError::Warn).map_err(|e| scan::unreadable_root(p, &e))?;
-        let mut matched = Vec::new();
         for entry in entries.flatten() {
             let ep = entry.path();
             // Extension first (cheap), then confirm the container magic. The
@@ -812,17 +810,13 @@ fn discover_pdbs(paths: &[PathBuf], extra: &ExtraSuffixes) -> anyhow::Result<Vec
             {
                 continue;
             }
-            if pdb::looks_like_pdb(ep) {
-                matched.push(ep.to_path_buf());
-            }
-        }
-        for ep in scan::dedup_same_file(matched) {
-            if seen.insert(ep.clone()) {
-                out.push(ep);
+            if pdb::looks_like_pdb(ep) && seen.insert(ep.to_path_buf()) {
+                out.push(ep.to_path_buf());
             }
         }
     }
-    Ok(out)
+    // Once, across every root: a link under one root may point into another.
+    Ok(scan::dedup_same_file(out, |p| p.as_path()))
 }
 
 /// Pack and upload one or more Windows `.pdb` files, keyed by their debug id.
@@ -4740,6 +4734,19 @@ mod symlink_policy_tests {
             names(found, &root),
             vec!["real/mapping.txt", "solo/mapping.txt"]
         );
+    }
+
+    #[test]
+    fn a_link_into_another_root_counts_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("x.js.map"), b"{}").unwrap();
+        symlink(b.join("x.js.map"), a.join("x.js.map")).unwrap();
+        let found = discover_sourcemaps(&[a, b.clone()], &ExtraSuffixes::default()).unwrap();
+        let paths: Vec<_> = found.into_iter().map(|c| c.path).collect();
+        assert_eq!(paths, vec![b.join("x.js.map")]);
     }
 
     #[test]

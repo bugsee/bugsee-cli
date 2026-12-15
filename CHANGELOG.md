@@ -13,7 +13,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   an unreadable root directory now fails with exit 10 (11 for `elf`, as before) instead of reading as
   "empty" -- so `sourcemaps --allow-empty` on an unreadable directory exits 10, not 0.
   A symlink to a file is now read by `proguard`, `sourcemaps`, `pdb` and `portable-pdb` too (it was
-  skipped); a link and its target count once. An unreadable entry below the root is now logged as a
+  skipped); a link and its target count once, even across roots. That can change an exit code in
+  edge cases: a directory whose only mapping/PDB is a symlink used to exit 10 and now uploads (0); a
+  symlinked `.map` with no debug id used to be skipped and is now handled like any other map; a
+  symlink to an unreadable target now fails when read. An unreadable entry below the root is now logged as a
   warning (`elf` and `portable-pdb` still fail). `rust` discovery keeps its own walker.
 
 ### Security

@@ -43,8 +43,8 @@ pub enum OnError {
 /// left unfollowed so a link shows up as a link. See the module docs for the
 /// policy.
 ///
-/// Lazy, so a walk over a whole `DerivedData` or `node_modules` tree holds one
-/// directory's listing at a time, not the tree. The root is listed eagerly, so
+/// Lazy, so a walk over a whole `DerivedData` or `node_modules` tree holds the
+/// listings along the current path (depth x width), not the tree. The root is listed eagerly, so
 /// an unreadable root is the `Err` of this call; an entry error below it is an
 /// `Err` item under [`OnError::Fail`] and a logged skip under [`OnError::Warn`]
 /// (which therefore never yields an `Err`).
@@ -54,7 +54,7 @@ pub fn walk(
 ) -> std::io::Result<impl Iterator<Item = std::io::Result<DirEntry>>> {
     // Listing the root up front is what separates "unreadable" from "empty":
     // `WalkDir` reports a root it cannot list as one more skippable entry error.
-    std::fs::read_dir(root).map_err(|e| with_path(root, e))?;
+    std::fs::read_dir(root)?;
 
     Ok(WalkDir::new(root)
         .follow_links(false)
@@ -82,30 +82,34 @@ pub fn files(
 }
 
 /// Drop candidates that are the same file reached twice, e.g. `app.js.map` and
-/// an `app.latest.js.map` symlink to it. Uploading both would register one
-/// identity twice (concurrently, for source maps). Of two paths to one file the
-/// real one is kept over a link; otherwise the first, so the order is stable.
-/// Run on the (small) set of candidates a caller kept, not on every file seen.
-pub fn dedup_same_file(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+/// an `app.latest.js.map` symlink to it, possibly under two different roots.
+/// Uploading both would register one identity twice (concurrently, for source
+/// maps). Of two paths to one file the real one is kept over a link; otherwise
+/// the first, so the order is stable. Run on the (small) set of candidates a
+/// caller kept across ALL its roots, not on every file seen.
+pub fn dedup_same_file<T>(items: Vec<T>, path: impl Fn(&T) -> &Path) -> Vec<T> {
     let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
-    if !paths.iter().any(|p| is_link(p)) {
-        return paths;
+    if !items.iter().any(|t| is_link(path(t))) {
+        // No link, nothing is reachable twice under another name. (The same path given twice
+        // is the caller's own `seen` set's business.)
+        return items;
     }
     let mut best: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
-    for (i, p) in paths.iter().enumerate() {
-        let key = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+    for (i, t) in items.iter().enumerate() {
+        let p = path(t);
+        let key = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         match best.get(&key) {
-            Some(&j) if !(is_link(&paths[j]) && !is_link(p)) => {}
+            Some(&j) if !(is_link(path(&items[j])) && !is_link(p)) => {}
             _ => {
                 best.insert(key, i);
             }
         }
     }
     let keep: std::collections::HashSet<usize> = best.into_values().collect();
-    paths
+    items
         .into_iter()
         .enumerate()
-        .filter_map(|(i, p)| keep.contains(&i).then_some(p))
+        .filter_map(|(i, t)| keep.contains(&i).then_some(t))
         .collect()
 }
 
@@ -116,7 +120,8 @@ pub fn is_file_like(entry: &DirEntry) -> bool {
 }
 
 /// The error for a root [`walk`] / [`files`] could not list: input not found
-/// (exit 10), naming the root and the OS reason.
+/// (exit 10), naming the root and the OS reason (the `io::Error` itself does not
+/// carry the path).
 pub fn unreadable_root(root: &Path, e: &std::io::Error) -> anyhow::Error {
     input_not_found(format!("cannot read {}: {e}", root.display()))
 }
@@ -153,10 +158,6 @@ pub fn nothing_found(what: &str, paths: &[PathBuf], hint: &str) -> anyhow::Error
             .collect::<Vec<_>>()
             .join(", ")
     ))
-}
-
-fn with_path(path: &Path, e: std::io::Error) -> std::io::Error {
-    std::io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -207,7 +208,6 @@ mod tests {
         for on_error in [OnError::Fail, OnError::Warn] {
             let e = walk(&gone, on_error).err().unwrap();
             assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
-            assert!(e.to_string().contains("gone"), "{e}");
         }
     }
 
@@ -291,7 +291,10 @@ mod tests {
         )
         .unwrap();
         let p = |r: &str| tmp.path().join(r);
-        let out = dedup_same_file(vec![p("linked/a.map"), p("other/b.map"), p("real/a.map")]);
+        let out = dedup_same_file(
+            vec![p("linked/a.map"), p("other/b.map"), p("real/a.map")],
+            |p| p.as_path(),
+        );
         assert_eq!(out, vec![p("other/b.map"), p("real/a.map")]);
     }
 

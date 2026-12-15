@@ -168,6 +168,12 @@ fn an_unreadable_root_fails() {
         // that is the code its integrators already see.
         let want = if *kind == "elf" { INVALID } else { NOT_FOUND };
         assert_eq!(code(&out), want, "{kind}: {}", stderr(&out));
+        // Named as unreadable, not "nothing found": the old walkers read it as empty.
+        let msg = stderr(&out);
+        assert!(
+            msg.contains("cannot read") || msg.contains("cannot scan"),
+            "{kind}: {msg}"
+        );
     }
     unlock(&dir);
 }
