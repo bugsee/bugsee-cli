@@ -51,12 +51,14 @@ pub fn discover(paths: &[PathBuf], extra: &ExtraSuffixes) -> anyhow::Result<Vec<
         }
         let entries =
             scan::files(path, OnError::Warn).map_err(|e| scan::unreadable_root(path, &e))?;
-        for entry in entries {
-            let p = entry.path();
-            if is_linemap_json(p) || extra.matches_path(p) {
-                if let Some(bundle) = bundle_from_json(p) {
-                    found.push(bundle);
-                }
+        let matched = entries
+            .flatten()
+            .filter(|e| is_linemap_json(e.path()) || extra.matches_path(e.path()))
+            .map(|e| e.into_path())
+            .collect();
+        for p in scan::dedup_same_file(matched) {
+            if let Some(bundle) = bundle_from_json(&p) {
+                found.push(bundle);
             }
         }
     }

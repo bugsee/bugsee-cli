@@ -272,8 +272,8 @@ carries no `sourcesContent` is uploaded byte-for-byte unchanged.
 `--allow-empty` turns "nothing to upload" into success (exit 0) instead of
 exit 10 (no maps found) or 11 (only stylesheet / type-declaration maps found) — a monorepo package built without maps, or a framework whose server
 output has none, is a legitimate no-op rather than a reason to fail the build.
-A path that does not exist is an error regardless (`path does not exist: <p>`,
-exit 10) — including when other paths do hold maps — so a typo or a build that
+A path that does not exist, or a directory that cannot be listed, is an error
+regardless (`path does not exist: <p>` / `cannot read <p>`, exit 10) — including when other paths do hold maps — so a typo or a build that
 never ran cannot half-upload a build's symbols.
 
 `--concurrency`, `--allow-empty` and `--strip-sources-content` apply to

@@ -42,33 +42,71 @@ pub enum OnError {
 /// Every entry under `root` (the root itself included), sorted, with symlinks
 /// left unfollowed so a link shows up as a link. See the module docs for the
 /// policy.
-pub fn walk(root: &Path, on_error: OnError) -> std::io::Result<Vec<DirEntry>> {
+///
+/// Lazy, so a walk over a whole `DerivedData` or `node_modules` tree holds one
+/// directory's listing at a time, not the tree. The root is listed eagerly, so
+/// an unreadable root is the `Err` of this call; an entry error below it is an
+/// `Err` item under [`OnError::Fail`] and a logged skip under [`OnError::Warn`]
+/// (which therefore never yields an `Err`).
+pub fn walk(
+    root: &Path,
+    on_error: OnError,
+) -> std::io::Result<impl Iterator<Item = std::io::Result<DirEntry>>> {
     // Listing the root up front is what separates "unreadable" from "empty":
     // `WalkDir` reports a root it cannot list as one more skippable entry error.
     std::fs::read_dir(root).map_err(|e| with_path(root, e))?;
 
-    let mut out = Vec::new();
-    for entry in WalkDir::new(root).follow_links(false).sort_by_file_name() {
-        match entry {
-            Ok(entry) => out.push(entry),
+    Ok(WalkDir::new(root)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_map(move |entry| match entry {
+            Ok(entry) => Some(Ok(entry)),
             Err(e) => match on_error {
-                OnError::Fail => return Err(e.into()),
+                OnError::Fail => Some(Err(e.into())),
                 OnError::Warn => {
                     tracing::warn!(error = %e, "skipping an unreadable path while scanning");
+                    None
                 }
             },
-        }
-    }
-    Ok(out)
+        }))
 }
 
 /// The regular files under `root`, plus symlinks that resolve to a file (a
 /// dangling link or a link to a directory is not a file). See [`walk`].
-pub fn files(root: &Path, on_error: OnError) -> std::io::Result<Vec<DirEntry>> {
-    Ok(walk(root, on_error)?
+pub fn files(
+    root: &Path,
+    on_error: OnError,
+) -> std::io::Result<impl Iterator<Item = std::io::Result<DirEntry>>> {
+    Ok(walk(root, on_error)?.filter(|entry| entry.as_ref().map_or(true, is_file_like)))
+}
+
+/// Drop candidates that are the same file reached twice, e.g. `app.js.map` and
+/// an `app.latest.js.map` symlink to it. Uploading both would register one
+/// identity twice (concurrently, for source maps). Of two paths to one file the
+/// real one is kept over a link; otherwise the first, so the order is stable.
+/// Run on the (small) set of candidates a caller kept, not on every file seen.
+pub fn dedup_same_file(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    if !paths.iter().any(|p| is_link(p)) {
+        return paths;
+    }
+    let mut best: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
+    for (i, p) in paths.iter().enumerate() {
+        let key = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        match best.get(&key) {
+            Some(&j) if !(is_link(&paths[j]) && !is_link(p)) => {}
+            _ => {
+                best.insert(key, i);
+            }
+        }
+    }
+    let keep: std::collections::HashSet<usize> = best.into_values().collect();
+    paths
         .into_iter()
-        .filter(is_file_like)
-        .collect())
+        .enumerate()
+        .filter_map(|(i, p)| keep.contains(&i).then_some(p))
+        .collect()
 }
 
 /// Whether `entry` is a regular file or a symlink that resolves to one.
@@ -151,7 +189,13 @@ mod tests {
             touch(tmp.path(), f);
         }
         assert_eq!(
-            rel(tmp.path(), files(tmp.path(), OnError::Fail).unwrap()),
+            rel(
+                tmp.path(),
+                files(tmp.path(), OnError::Fail)
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect()
+            ),
             ["a/y.txt", "a.txt", "b/a.txt", "b/z.txt", "c.txt"]
         );
     }
@@ -161,7 +205,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let gone = tmp.path().join("gone");
         for on_error in [OnError::Fail, OnError::Warn] {
-            let e = walk(&gone, on_error).unwrap_err();
+            let e = walk(&gone, on_error).err().unwrap();
             assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
             assert!(e.to_string().contains("gone"), "{e}");
         }
@@ -182,11 +226,23 @@ mod tests {
         symlink(&root, root.join("real/loop")).unwrap();
 
         assert_eq!(
-            rel(&root, files(&root, OnError::Fail).unwrap()),
+            rel(
+                &root,
+                files(&root, OnError::Fail)
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect()
+            ),
             ["link.txt", "real/a.txt"]
         );
         // `walk` keeps links as links, so a caller can decide for itself.
-        let all = rel(&root, walk(&root, OnError::Fail).unwrap());
+        let all = rel(
+            &root,
+            walk(&root, OnError::Fail)
+                .unwrap()
+                .map(Result::unwrap)
+                .collect(),
+        );
         assert!(all.contains(&"dangling.txt".to_string()), "{all:?}");
     }
 
@@ -207,8 +263,11 @@ mod tests {
         }
 
         let warned = files(&root, OnError::Warn).unwrap();
-        assert_eq!(rel(&root, warned), ["ok/a.txt"]);
-        assert!(files(&root, OnError::Fail).is_err());
+        assert_eq!(
+            rel(&root, warned.map(Result::unwrap).collect()),
+            ["ok/a.txt"]
+        );
+        assert!(files(&root, OnError::Fail).unwrap().any(|e| e.is_err()));
 
         lock(&root, 0o000);
         for on_error in [OnError::Fail, OnError::Warn] {
@@ -216,6 +275,24 @@ mod tests {
         }
         lock(&root, 0o755);
         lock(&root.join("locked"), 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dedup_keeps_the_real_file_over_its_link() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        touch(tmp.path(), "real/a.map");
+        touch(tmp.path(), "other/b.map");
+        std::fs::create_dir_all(tmp.path().join("linked")).unwrap();
+        symlink(
+            tmp.path().join("real/a.map"),
+            tmp.path().join("linked/a.map"),
+        )
+        .unwrap();
+        let p = |r: &str| tmp.path().join(r);
+        let out = dedup_same_file(vec![p("linked/a.map"), p("other/b.map"), p("real/a.map")]);
+        assert_eq!(out, vec![p("other/b.map"), p("real/a.map")]);
     }
 
     #[test]

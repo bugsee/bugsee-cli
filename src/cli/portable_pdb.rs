@@ -75,7 +75,8 @@ fn sibling_pdb(dll: &Path) -> Option<PathBuf> {
 
 /// Find the assemblies (with their pdbs) under `paths`.
 ///
-/// A directory is walked recursively without following symlinks; a dll with no pdb beside it is
+/// A directory is walked recursively (directory symlinks are not descended, a symlink to a file is
+/// read); a dll with no pdb beside it is
 /// skipped (Unity's own `UnityEngine.*` and the BCL ship no pdb), and so is a file that is not a
 /// .NET assembly. A path NAMING a file is stricter: it must have its pdb.
 pub fn discover(paths: &[PathBuf], shipped_dir: Option<&Path>) -> anyhow::Result<Vec<Pair>> {
@@ -95,6 +96,8 @@ pub fn discover(paths: &[PathBuf], shipped_dir: Option<&Path>) -> anyhow::Result
             let entries = scan::files(path, OnError::Fail)
                 .map_err(|e| input_not_found(format!("cannot read {}: {e}", path.display())))?;
             for entry in entries {
+                let entry = entry
+                    .map_err(|e| input_not_found(format!("cannot read {}: {e}", path.display())))?;
                 if is_dll(entry.path()) {
                     match sibling_pdb(entry.path()) {
                         Some(pdb) => add(&mut found, entry.path().to_path_buf(), pdb),

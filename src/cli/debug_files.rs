@@ -710,13 +710,16 @@ fn discover_mappings(paths: &[PathBuf], extra: &ExtraSuffixes) -> anyhow::Result
             continue;
         }
         let entries = scan::files(p, OnError::Warn).map_err(|e| scan::unreadable_root(p, &e))?;
-        for entry in entries {
-            let name = entry.file_name().to_string_lossy();
-            if proguard::looks_like_mapping_filename(name.as_ref()) || extra.matches(name.as_ref())
-            {
-                out.push(entry.into_path());
-            }
-        }
+        // `Warn` never yields an `Err`, so `flatten` drops nothing.
+        let matched = entries
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy();
+                proguard::looks_like_mapping_filename(name.as_ref()) || extra.matches(name.as_ref())
+            })
+            .map(|entry| entry.into_path())
+            .collect();
+        out.extend(scan::dedup_same_file(matched));
     }
     Ok(out)
 }
@@ -753,16 +756,22 @@ fn discover_sourcemaps(
         // Sorted by the scanner, so a batch is processed in the same order on every
         // run and platform: a log from one CI run then describes the next one too.
         let entries = scan::files(p, OnError::Warn).map_err(|e| scan::unreadable_root(p, &e))?;
-        for entry in entries {
-            if entry.path().extension().and_then(|e| e.to_str()) == Some("map")
-                || extra.matches_path(entry.path())
-            {
-                out.push(SourcemapCandidate {
-                    path: entry.into_path(),
+        let matched = entries
+            .flatten()
+            .filter(|entry| {
+                entry.path().extension().and_then(|e| e.to_str()) == Some("map")
+                    || extra.matches_path(entry.path())
+            })
+            .map(|entry| entry.into_path())
+            .collect();
+        out.extend(
+            scan::dedup_same_file(matched)
+                .into_iter()
+                .map(|path| SourcemapCandidate {
+                    path,
                     explicit: false,
-                });
-            }
-        }
+                }),
+        );
     }
     Ok(out)
 }
@@ -789,7 +798,8 @@ fn discover_pdbs(paths: &[PathBuf], extra: &ExtraSuffixes) -> anyhow::Result<Vec
             continue;
         }
         let entries = scan::files(p, OnError::Warn).map_err(|e| scan::unreadable_root(p, &e))?;
-        for entry in entries {
+        let mut matched = Vec::new();
+        for entry in entries.flatten() {
             let ep = entry.path();
             // Extension first (cheap), then confirm the container magic. The
             // comparison is case-insensitive: Windows filesystems are, and
@@ -802,8 +812,13 @@ fn discover_pdbs(paths: &[PathBuf], extra: &ExtraSuffixes) -> anyhow::Result<Vec
             {
                 continue;
             }
-            if pdb::looks_like_pdb(ep) && seen.insert(ep.to_path_buf()) {
-                out.push(ep.to_path_buf());
+            if pdb::looks_like_pdb(ep) {
+                matched.push(ep.to_path_buf());
+            }
+        }
+        for ep in scan::dedup_same_file(matched) {
+            if seen.insert(ep.clone()) {
+                out.push(ep);
             }
         }
     }
@@ -1157,7 +1172,7 @@ pub(crate) fn discover_dsyms(
             continue;
         }
         let entries = scan::walk(p, OnError::Warn).map_err(|e| scan::unreadable_root(p, &e))?;
-        for entry in entries {
+        for entry in entries.flatten() {
             let ep = entry.path();
             if entry.file_type().is_dir() && is_dsym_bundle(ep) && seen.insert(ep.to_path_buf()) {
                 out.push(ep.to_path_buf());
@@ -4694,6 +4709,9 @@ mod symlink_policy_tests {
         std::fs::create_dir_all(root.join("linked")).unwrap();
         symlink(root.join("real").join(name), root.join("linked").join(name)).unwrap();
         symlink(&outside, root.join("link_dir")).unwrap();
+        // A link to a DIFFERENT file is a candidate of its own.
+        std::fs::create_dir_all(root.join("solo")).unwrap();
+        symlink(outside.join(name), root.join("solo").join(name)).unwrap();
         (tmp, root)
     }
 
@@ -4716,10 +4734,11 @@ mod symlink_policy_tests {
         let (_tmp, root) = tree("mapping.txt");
         let found =
             discover_mappings(std::slice::from_ref(&root), &ExtraSuffixes::default()).unwrap();
-        // A symlink to a file is read; a directory symlink is not descended.
+        // A symlink to a file is read; a directory symlink is not descended; a link and its
+        // target are one file, reported once (as the real path).
         assert_eq!(
             names(found, &root),
-            vec!["linked/mapping.txt", "real/mapping.txt"]
+            vec!["real/mapping.txt", "solo/mapping.txt"]
         );
     }
 
@@ -4730,7 +4749,7 @@ mod symlink_policy_tests {
             discover_sourcemaps(std::slice::from_ref(&root), &ExtraSuffixes::default()).unwrap();
         assert_eq!(
             names(found.into_iter().map(|c| c.path), &root),
-            vec!["linked/app.js.map", "real/app.js.map"]
+            vec!["real/app.js.map", "solo/app.js.map"]
         );
     }
 
@@ -4745,8 +4764,8 @@ mod symlink_policy_tests {
         assert_eq!(
             names(found.into_iter().map(|b| b.json_path), &root),
             vec![
-                "linked/LineNumberMappings.json",
-                "real/LineNumberMappings.json"
+                "real/LineNumberMappings.json",
+                "solo/LineNumberMappings.json"
             ]
         );
     }

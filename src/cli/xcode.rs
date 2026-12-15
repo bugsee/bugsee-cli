@@ -1500,9 +1500,9 @@ async fn upload_dsyms_strict(
     // "Nothing to upload" #2: the folder exists but holds no bundles. Decided
     // here rather than by interpreting `run_dsym_upload`'s InputNotFound, which
     // cannot distinguish this from a genuinely bad input path.
-    // Listing the folder BEFORE discovery, because `discover_dsyms` walks with
-    // `filter_map(Result::ok)` and `resolve_dsym_folder` tests `is_dir()` —
-    // both of which turn "permission denied" into "empty". That is the Xcode
+    // Listing the folder BEFORE discovery, because `resolve_dsym_folder` tests
+    // `is_dir()` (which turns "permission denied" into "no folder") and an
+    // unreadable subtree is only a warning to the shared scanner. That is the Xcode
     // 15+ ENABLE_USER_SCRIPT_SANDBOXING case this command documents: the
     // sandbox denies the directory LISTING, not the DWARF parse, so it would
     // otherwise never reach the "could not read a bundle" path below and would
