@@ -4684,3 +4684,102 @@ mod blocking_failed_tests {
         assert!(err.to_string().contains("packing x.map failed to run"));
     }
 }
+
+/// How each walker treats symlinks (issue #71). They were written one at a time and disagreed:
+/// these pin the answers so the shared scanner changes them knowingly.
+#[cfg(all(test, unix))]
+mod symlink_policy_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    /// `root/real/<name>` (a file), `root/link_file` -> it, `outside/<name>` reachable only
+    /// through the directory symlink `root/link_dir`.
+    fn tree(name: &str) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::write(root.join("real").join(name), b"{}").unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join(name), b"{}").unwrap();
+        symlink(
+            root.join("real").join(name),
+            root.join(format!("link_{name}")),
+        )
+        .unwrap();
+        symlink(&outside, root.join("link_dir")).unwrap();
+        (tmp, root)
+    }
+
+    fn names(found: impl IntoIterator<Item = PathBuf>, root: &Path) -> Vec<String> {
+        let mut n: Vec<String> = found
+            .into_iter()
+            .map(|p| {
+                p.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        n.sort();
+        n
+    }
+
+    #[test]
+    fn proguard_symlink_policy() {
+        let (_tmp, root) = tree("mapping.txt");
+        let found = discover_mappings(std::slice::from_ref(&root), &ExtraSuffixes::default());
+        assert_eq!(names(found, &root), vec!["real/mapping.txt"]);
+    }
+
+    #[test]
+    fn sourcemaps_symlink_policy() {
+        let (_tmp, root) = tree("app.js.map");
+        let found = discover_sourcemaps(std::slice::from_ref(&root), &ExtraSuffixes::default());
+        assert_eq!(
+            names(found.into_iter().map(|c| c.path), &root),
+            vec!["real/app.js.map"]
+        );
+    }
+
+    #[test]
+    fn il2cpp_symlink_policy() {
+        let (_tmp, root) = tree("LineNumberMappings.json");
+        // The mappings file must carry its exact name, so link it from a directory of its own.
+        std::fs::create_dir_all(root.join("linked")).unwrap();
+        symlink(
+            root.join("real/LineNumberMappings.json"),
+            root.join("linked/LineNumberMappings.json"),
+        )
+        .unwrap();
+        let found = crate::symbols::il2cpp_linemap::discover(
+            std::slice::from_ref(&root),
+            &ExtraSuffixes::default(),
+        );
+        assert_eq!(
+            names(found.into_iter().map(|b| b.json_path), &root),
+            vec![
+                "linked/LineNumberMappings.json",
+                "real/LineNumberMappings.json"
+            ]
+        );
+    }
+
+    #[test]
+    fn dsym_symlink_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let bundle = |dir: &Path| {
+            let b = dir.join("App.dSYM");
+            std::fs::create_dir_all(b.join("Contents/Resources/DWARF")).unwrap();
+            b
+        };
+        let real = bundle(&root.join("real"));
+        let outside = tmp.path().join("outside");
+        bundle(&outside);
+        symlink(&real, root.join("link_App.dSYM")).unwrap();
+        symlink(&outside, root.join("link_dir")).unwrap();
+        let found = discover_dsyms(std::slice::from_ref(&root), &ExtraSuffixes::default());
+        assert_eq!(names(found, &root), vec!["real/App.dSYM"]);
+    }
+}
