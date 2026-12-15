@@ -21,7 +21,7 @@ pub enum DebugFilesCommand {
         ///
         /// A directory is walked recursively, in file-name order, the same way for every type
         /// except `rust`: directory symlinks are not descended, a symlink to a file is read when it points inside the
-        /// scanned directory (one pointing out of it is skipped with a warning, except for `--type elf`
+        /// scanned directory (one pointing out of it is skipped, except for `--type elf`
         /// and `--type il2cpp-linemap`, which read it wherever it points), a
         /// directory that cannot be listed fails the run (exit 10; exit 11 for `--type elf`), and
         /// a directory with nothing for the type in it exits 10 (`--allow-empty` relaxes that for

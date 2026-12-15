@@ -13,8 +13,8 @@
 //! - **Symlinks.** Never followed while walking, so a walk cannot loop or
 //!   wander: a symlink to a directory is not descended. A symlink to a FILE is
 //!   a candidate and is read through, but [`files`] by default only when the
-//!   file is inside the root ([`Links::WithinRoot`]; a link out of it is skipped
-//!   with a warning): a build directory is not trusted to say what the CLI
+//!   file is inside the root ([`Links::WithinRoot`]; a link out of it is skipped,
+//!   logged at debug level): a build directory is not trusted to say what the CLI
 //!   reads, and a `mapping.txt -> /etc/secret` in a checkout must not be
 //!   uploaded. Types that always read links wherever they point (`elf`, via
 //!   [`walk`], and `il2cpp-linemap`) say so explicitly ([`Links::Anywhere`]).
@@ -82,7 +82,7 @@ pub fn walk(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Links {
     /// Only a link whose target is inside the (canonical) root; any other is
-    /// skipped with a warning naming it.
+    /// skipped (logged at debug level).
     WithinRoot,
     /// Any link that resolves to a file, wherever it points.
     Anywhere,
@@ -115,7 +115,9 @@ pub fn files(
         if target.as_ref().is_ok_and(|t| t.starts_with(canonical_root)) {
             return true;
         }
-        tracing::warn!(
+        // `debug`, not `warn`: this runs before the caller's name match, so a tree full of
+        // unrelated external links (`node_modules/.bin`, a Nix store) would bury real warnings.
+        tracing::debug!(
             link = %entry.path().display(),
             target = ?target.ok(),
             "skipping a symlink that points outside the scanned directory"
