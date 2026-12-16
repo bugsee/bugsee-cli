@@ -93,7 +93,7 @@ pub fn discover(paths: &[PathBuf], shipped_dir: Option<&Path>) -> anyhow::Result
         if path.is_dir() {
             // Fail on ANY unreadable entry: a skipped subtree would silently drop assemblies from
             // the batch, and the build would go green with their line numbers missing.
-            let entries = scan::files(path, OnError::Fail, Links::WithinRoot)
+            let entries = scan::files(path, OnError::Fail, Links::Skip)
                 .map_err(|e| input_not_found(format!("cannot read {}: {e}", path.display())))?;
             for entry in entries {
                 let entry = entry

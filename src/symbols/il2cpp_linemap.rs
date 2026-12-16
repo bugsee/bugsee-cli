@@ -38,6 +38,7 @@ pub struct LinemapBundle {
 pub fn discover(paths: &[PathBuf], extra: &ExtraSuffixes) -> anyhow::Result<Vec<LinemapBundle>> {
     let mut found = Vec::new();
     for path in paths {
+        scan::check_root_statable(path)?;
         if path.is_file() {
             if is_linemap_json(path) || extra.matches_path(path) {
                 if let Some(bundle) = bundle_from_json(path) {
@@ -49,7 +50,7 @@ pub fn discover(paths: &[PathBuf], extra: &ExtraSuffixes) -> anyhow::Result<Vec<
         if !path.is_dir() {
             continue;
         }
-        let entries = scan::files(path, OnError::Warn, Links::Anywhere)
+        let entries = scan::files(path, OnError::Warn, Links::Read)
             .map_err(|e| scan::unreadable_root(path, &e))?;
         for e in entries.flatten() {
             let p = e.path();
@@ -62,12 +63,7 @@ pub fn discover(paths: &[PathBuf], extra: &ExtraSuffixes) -> anyhow::Result<Vec<
     }
     found.sort_by(|a, b| a.json_path.cmp(&b.json_path));
     found.dedup_by(|a, b| a.json_path == b.json_path);
-    // Once, across every root: a link under one root may point into another.
-    Ok(scan::dedup_same_file(
-        found,
-        |b| b.json_path.as_path(),
-        |_| true,
-    ))
+    Ok(found)
 }
 
 fn is_linemap_json(path: &Path) -> bool {

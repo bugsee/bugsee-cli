@@ -193,3 +193,28 @@ fn allow_empty_does_not_swallow_an_unreadable_root() {
     assert!(stderr(&out).contains("cannot read"), "{}", stderr(&out));
     unlock(&dir);
 }
+
+/// A root the process may not even stat (its parent denies search) is an error, not a missing
+/// path to skip with a warning: skipping would carry on with whatever other roots were given.
+#[cfg(unix)]
+#[test]
+fn a_root_that_cannot_be_statted_fails_rather_than_being_skipped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(dir) = unreadable_root(tmp.path()) else {
+        return;
+    };
+    let inner = dir.join("inner");
+    for (kind, extra) in TYPES {
+        if matches!(*kind, "sourcemaps" | "elf" | "portable-pdb") {
+            continue; // these already pre-check the path and fail
+        }
+        let out = upload(kind, extra, &[], &inner);
+        assert_eq!(code(&out), NOT_FOUND, "{kind}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("cannot read"),
+            "{kind}: {}",
+            stderr(&out)
+        );
+    }
+    unlock(&dir);
+}

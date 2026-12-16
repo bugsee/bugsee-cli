@@ -12,13 +12,11 @@
 //!   must not turn it into a green build).
 //! - **Symlinks.** Never followed while walking, so a walk cannot loop or
 //!   wander: a symlink to a directory is not descended. A symlink to a FILE is
-//!   a candidate and is read through, but [`files`] by default only when the
-//!   file is inside the root ([`Links::WithinRoot`]; a link out of it is skipped,
-//!   logged at debug level): a build directory is not trusted to say what the CLI
-//!   reads, and a `mapping.txt -> /etc/secret` in a checkout must not be
-//!   uploaded. Types that always read links wherever they point (`elf`, via
-//!   [`walk`], and `il2cpp-linemap`) say so explicitly ([`Links::Anywhere`]).
-//!   The same file reached by two names counts once ([`dedup_same_file`]).
+//!   skipped by [`files`] with [`Links::Skip`] (what `proguard`, `sourcemaps`,
+//!   `pdb` and `portable-pdb` always did: a build directory is not trusted to say
+//!   what the CLI reads, and a `mapping.txt -> /etc/secret` in a checkout must not
+//!   be uploaded), and read through with [`Links::Read`] (`il2cpp-linemap`) or by
+//!   walking with [`walk`] (`elf`), as those types always did.
 //! - **Order.** Sorted by file name at every level, so a batch is processed in
 //!   the same order on every run and platform.
 //! - **Errors below the root** follow the caller's [`OnError`]: `Fail` when a
@@ -78,102 +76,29 @@ pub fn walk(
         }))
 }
 
-/// Which symlinks to files [`files`] reads.
+/// What [`files`] does with a symlink to a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Links {
-    /// Only a link whose target is inside the (canonical) root; any other is
-    /// skipped (logged at debug level).
-    WithinRoot,
-    /// Any link that resolves to a file, wherever it points.
-    Anywhere,
+    /// Ignore it: only regular files are candidates.
+    Skip,
+    /// Read it through, wherever it points (a dangling link, or one to a
+    /// directory, is still not a file).
+    Read,
 }
 
-/// The regular files under `root`, plus symlinks that resolve to a file (a
-/// dangling link or a link to a directory is not a file), per `links`. See
-/// [`walk`].
+/// The files under `root`: regular files, plus symlinks that resolve to a file
+/// when `links` is [`Links::Read`]. See [`walk`].
 pub fn files(
     root: &Path,
     on_error: OnError,
     links: Links,
 ) -> std::io::Result<impl Iterator<Item = std::io::Result<DirEntry>>> {
-    files_with(root, on_error, links, |p| std::fs::canonicalize(p))
-}
-
-/// [`files`] with the canonicalizer injected, so a volume where it fails can be tested.
-///
-/// The root is canonicalized lazily, on the first file symlink: a tree with no links never needs
-/// it, and on some Windows volumes (RAM disks, shared-folder file systems) `canonicalize` fails
-/// on a perfectly readable tree. Only [`walk`]'s `read_dir` decides that a root is unreadable. A
-/// link whose root or target cannot be canonicalized cannot be shown to be inside the root, so it
-/// is treated as outside it.
-fn files_with(
-    root: &Path,
-    on_error: OnError,
-    links: Links,
-    canonicalize: impl Fn(&Path) -> std::io::Result<PathBuf>,
-) -> std::io::Result<impl Iterator<Item = std::io::Result<DirEntry>>> {
-    let root = root.to_path_buf();
-    let canonical_root: std::cell::OnceCell<Option<PathBuf>> = std::cell::OnceCell::new();
-    Ok(walk(&root, on_error)?.filter(move |entry| {
-        let Ok(entry) = entry else { return true };
-        if !is_file_like(entry) {
-            return false;
-        }
-        if !entry.file_type().is_symlink() || links == Links::Anywhere {
-            return true;
-        }
-        let target = canonicalize(entry.path());
-        let inside = canonical_root
-            .get_or_init(|| canonicalize(&root).ok())
-            .as_ref()
-            .zip(target.as_ref().ok())
-            .is_some_and(|(root, target)| target.starts_with(root));
-        if inside {
-            return true;
-        }
-        // `debug`, not `warn`: this runs before the caller's name match, so a tree full of
-        // unrelated external links (`node_modules/.bin`, a Nix store) would bury real warnings.
-        tracing::debug!(
-            link = %entry.path().display(),
-            target = ?target.ok(),
-            "skipping a symlink that points outside the scanned directory"
-        );
-        false
+    Ok(walk(root, on_error)?.filter(move |entry| {
+        entry.as_ref().map_or(true, |entry| match links {
+            Links::Skip => entry.file_type().is_file(),
+            Links::Read => is_file_like(entry),
+        })
     }))
-}
-
-/// Drop candidates that are the same file reached twice, e.g. `app.js.map` and
-/// an `app.latest.js.map` symlink to it, possibly under two different roots.
-/// Uploading both would register one identity twice (concurrently, for source
-/// maps). Of the paths to one file the winner is an `explicit` one (named by
-/// the caller, so never swapped for a walked path), then a real file over a
-/// link, then the first; the order of the survivors is kept. Run on the (small)
-/// set of candidates a caller kept across ALL its roots, not on every file seen.
-pub fn dedup_same_file<T>(
-    items: Vec<T>,
-    path: impl Fn(&T) -> &Path,
-    explicit: impl Fn(&T) -> bool,
-) -> Vec<T> {
-    let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
-    // Lower wins; ties go to the earlier item.
-    let rank = |t: &T| (!explicit(t), is_link(path(t)));
-    let mut best: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
-    for (i, t) in items.iter().enumerate() {
-        let p = path(t);
-        let key = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        match best.get(&key) {
-            Some(&j) if rank(&items[j]) <= rank(t) => {}
-            _ => {
-                best.insert(key, i);
-            }
-        }
-    }
-    let keep: std::collections::HashSet<usize> = best.into_values().collect();
-    items
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, t)| keep.contains(&i).then_some(t))
-        .collect()
 }
 
 /// Whether `entry` is a regular file or a symlink that resolves to one.
@@ -187,6 +112,17 @@ pub fn is_file_like(entry: &DirEntry) -> bool {
 /// carry the path).
 pub fn unreadable_root(root: &Path, e: &std::io::Error) -> anyhow::Error {
     input_not_found(format!("cannot read {}: {e}", root.display()))
+}
+
+/// Reject a root whose existence cannot be determined. `is_file()` / `is_dir()` are `false` both
+/// for a path that is not there and for one the process may not stat (a parent without search
+/// permission), so a caller that skips "not a file or directory" would skip a denied root and
+/// carry on with a partial set. Only `NotFound` is "missing"; anything else is an error.
+pub fn check_root_statable(root: &Path) -> anyhow::Result<()> {
+    match std::fs::metadata(root) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(unreadable_root(root, &e)),
+        _ => Ok(()),
+    }
 }
 
 /// The empty-input policy: a scan that found nothing for `what` is a
@@ -255,7 +191,7 @@ mod tests {
         assert_eq!(
             rel(
                 tmp.path(),
-                files(tmp.path(), OnError::Fail, Links::WithinRoot)
+                files(tmp.path(), OnError::Fail, Links::Skip)
                     .unwrap()
                     .map(Result::unwrap)
                     .collect()
@@ -276,7 +212,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn file_symlinks_are_read_only_within_the_root_and_directory_symlinks_are_not_descended() {
+    fn file_symlinks_are_skipped_or_read_by_policy_and_directory_symlinks_are_not_descended() {
         use std::os::unix::fs::symlink;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("root");
@@ -285,7 +221,7 @@ mod tests {
         symlink(root.join("real/a.txt"), root.join("link.txt")).unwrap();
         symlink(tmp.path().join("outside"), root.join("linkdir")).unwrap();
         symlink(tmp.path().join("nowhere"), root.join("dangling.txt")).unwrap();
-        // A link to a file OUTSIDE the root: read only when the caller says so.
+        // A link to a file OUTSIDE the root.
         symlink(
             tmp.path().join("outside/escaped.txt"),
             root.join("escape.txt"),
@@ -297,21 +233,18 @@ mod tests {
         assert_eq!(
             rel(
                 &root,
-                files(&root, OnError::Fail, Links::WithinRoot)
+                files(&root, OnError::Fail, Links::Skip)
                     .unwrap()
                     .map(Result::unwrap)
                     .collect()
             ),
-            ["link.txt", "real/a.txt"]
+            ["real/a.txt"]
         );
-        let anywhere: Vec<_> = files(&root, OnError::Fail, Links::Anywhere)
+        let read: Vec<_> = files(&root, OnError::Fail, Links::Read)
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        assert_eq!(
-            rel(&root, anywhere),
-            ["escape.txt", "link.txt", "real/a.txt"]
-        );
+        assert_eq!(rel(&root, read), ["escape.txt", "link.txt", "real/a.txt"]);
         // `walk` keeps links as links, so a caller can decide for itself.
         let all = rel(
             &root,
@@ -339,12 +272,12 @@ mod tests {
             return; // permissions do not bite (running as root)
         }
 
-        let warned = files(&root, OnError::Warn, Links::WithinRoot).unwrap();
+        let warned = files(&root, OnError::Warn, Links::Skip).unwrap();
         assert_eq!(
             rel(&root, warned.map(Result::unwrap).collect()),
             ["ok/a.txt"]
         );
-        assert!(files(&root, OnError::Fail, Links::WithinRoot)
+        assert!(files(&root, OnError::Fail, Links::Skip)
             .unwrap()
             .any(|e| e.is_err()));
 
@@ -354,83 +287,6 @@ mod tests {
         }
         lock(&root, 0o755);
         lock(&root.join("locked"), 0o755);
-    }
-
-    /// A volume where `canonicalize` fails must not turn a readable tree into an error: files are
-    /// still found, and only a symlink (which cannot be shown to be inside the root) is skipped.
-    #[cfg(unix)]
-    #[test]
-    fn a_failing_canonicalize_does_not_fail_a_readable_tree() {
-        use std::os::unix::fs::symlink;
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("root");
-        touch(&root, "real/a.txt");
-        symlink(root.join("real/a.txt"), root.join("link.txt")).unwrap();
-        let broken = |_: &Path| -> std::io::Result<PathBuf> {
-            Err(std::io::Error::other("canonicalize unsupported here"))
-        };
-        let got: Vec<_> = files_with(&root, OnError::Fail, Links::WithinRoot, broken)
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        assert_eq!(rel(&root, got), ["real/a.txt"]);
-        // `Anywhere` never needs it.
-        let got: Vec<_> = files_with(&root, OnError::Fail, Links::Anywhere, broken)
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        assert_eq!(rel(&root, got), ["link.txt", "real/a.txt"]);
-        // A tree without links never canonicalizes anything, not even the root.
-        let plain = tmp.path().join("plain");
-        touch(&plain, "a/b.txt");
-        let calls = std::cell::Cell::new(0);
-        let counting = |p: &Path| {
-            calls.set(calls.get() + 1);
-            std::fs::canonicalize(p)
-        };
-        let got: Vec<_> = files_with(&plain, OnError::Fail, Links::WithinRoot, counting)
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        assert_eq!(rel(&plain, got), ["a/b.txt"]);
-        assert_eq!(calls.get(), 0);
-        // An unreadable root is still `walk`'s `read_dir` failing, not canonicalize's.
-        assert!(files_with(
-            &tmp.path().join("gone"),
-            OnError::Fail,
-            Links::WithinRoot,
-            broken
-        )
-        .is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn dedup_keeps_the_real_file_over_its_link() {
-        use std::os::unix::fs::symlink;
-        let tmp = tempfile::tempdir().unwrap();
-        touch(tmp.path(), "real/a.map");
-        touch(tmp.path(), "other/b.map");
-        std::fs::create_dir_all(tmp.path().join("linked")).unwrap();
-        symlink(
-            tmp.path().join("real/a.map"),
-            tmp.path().join("linked/a.map"),
-        )
-        .unwrap();
-        let p = |r: &str| tmp.path().join(r);
-        let out = dedup_same_file(
-            vec![p("linked/a.map"), p("other/b.map"), p("real/a.map")],
-            |p| p.as_path(),
-            |_| false,
-        );
-        assert_eq!(out, vec![p("other/b.map"), p("real/a.map")]);
-        // A path the caller named is never swapped for another name of the same file.
-        let named = dedup_same_file(
-            vec![(p("linked/a.map"), true), (p("real/a.map"), false)],
-            |(p, _)| p.as_path(),
-            |(_, e)| *e,
-        );
-        assert_eq!(named, vec![(p("linked/a.map"), true)]);
     }
 
     #[test]

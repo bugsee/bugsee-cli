@@ -20,11 +20,10 @@ pub enum DebugFilesCommand {
         /// One or more directories or files to scan.
         ///
         /// A directory is walked recursively, in file-name order, the same way for every type
-        /// except `rust`: directory symlinks are not descended, a symlink to a file is read when it points inside the
-        /// scanned directory (one pointing out of it is skipped, except for `--type elf`
-        /// and `--type il2cpp-linemap`, which read it wherever it points), a
-        /// directory that cannot be listed fails the run (exit 10; exit 11 for `--type elf`), and
-        /// a directory with nothing for the type in it exits 10 (`--allow-empty` relaxes that for
+        /// except `rust`: directory symlinks are not descended, a symlink to a file is skipped
+        /// (except for `--type elf` and `--type il2cpp-linemap`, which read it), a directory
+        /// that cannot be listed fails the run (exit 10; exit 11 for `--type elf`), and a
+        /// directory with nothing for the type in it exits 10 (`--allow-empty` relaxes that for
         /// `--type sourcemaps` only). An unreadable entry BELOW the root is skipped with a
         /// warning, except for `--type elf` and `--type portable-pdb`, where it fails the run
         /// rather than upload a partial set.
@@ -702,6 +701,7 @@ async fn run_proguard_upload(
 fn discover_mappings(paths: &[PathBuf], extra: &ExtraSuffixes) -> anyhow::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for p in paths {
+        scan::check_root_statable(p)?;
         if p.is_file() {
             // Explicit file — trust the user.
             out.push(p.clone());
@@ -711,8 +711,8 @@ fn discover_mappings(paths: &[PathBuf], extra: &ExtraSuffixes) -> anyhow::Result
             tracing::warn!(path = %p.display(), "path does not exist or is not a file/dir; skipping");
             continue;
         }
-        let entries = scan::files(p, OnError::Warn, Links::WithinRoot)
-            .map_err(|e| scan::unreadable_root(p, &e))?;
+        let entries =
+            scan::files(p, OnError::Warn, Links::Skip).map_err(|e| scan::unreadable_root(p, &e))?;
         // `Warn` never yields an `Err`, so `flatten` drops nothing.
         out.extend(
             entries
@@ -725,8 +725,7 @@ fn discover_mappings(paths: &[PathBuf], extra: &ExtraSuffixes) -> anyhow::Result
                 .map(|entry| entry.into_path()),
         );
     }
-    // Once, across every root: a link under one root may point into another.
-    Ok(scan::dedup_same_file(out, |p| p.as_path(), |_| true))
+    Ok(out)
 }
 
 /// A source-map upload candidate, and whether the caller named it.
@@ -760,8 +759,8 @@ fn discover_sourcemaps(
         }
         // Sorted by the scanner, so a batch is processed in the same order on every
         // run and platform: a log from one CI run then describes the next one too.
-        let entries = scan::files(p, OnError::Warn, Links::WithinRoot)
-            .map_err(|e| scan::unreadable_root(p, &e))?;
+        let entries =
+            scan::files(p, OnError::Warn, Links::Skip).map_err(|e| scan::unreadable_root(p, &e))?;
         out.extend(
             entries
                 .flatten()
@@ -775,12 +774,7 @@ fn discover_sourcemaps(
                 }),
         );
     }
-    // Once, across every root: a link under one root may point into another.
-    Ok(scan::dedup_same_file(
-        out,
-        |c| c.path.as_path(),
-        |c| c.explicit,
-    ))
+    Ok(out)
 }
 
 /// Find `.pdb` files under `paths`.
@@ -794,6 +788,7 @@ fn discover_pdbs(paths: &[PathBuf], extra: &ExtraSuffixes) -> anyhow::Result<Vec
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for p in paths {
+        scan::check_root_statable(p)?;
         if p.is_file() {
             if seen.insert(p.clone()) {
                 out.push(p.clone());
@@ -804,8 +799,8 @@ fn discover_pdbs(paths: &[PathBuf], extra: &ExtraSuffixes) -> anyhow::Result<Vec
             tracing::warn!(path = %p.display(), "not a file or directory; skipping");
             continue;
         }
-        let entries = scan::files(p, OnError::Warn, Links::WithinRoot)
-            .map_err(|e| scan::unreadable_root(p, &e))?;
+        let entries =
+            scan::files(p, OnError::Warn, Links::Skip).map_err(|e| scan::unreadable_root(p, &e))?;
         for entry in entries.flatten() {
             let ep = entry.path();
             // Extension first (cheap), then confirm the container magic. The
@@ -824,8 +819,7 @@ fn discover_pdbs(paths: &[PathBuf], extra: &ExtraSuffixes) -> anyhow::Result<Vec
             }
         }
     }
-    // Once, across every root: a link under one root may point into another.
-    Ok(scan::dedup_same_file(out, |p| p.as_path(), |_| true))
+    Ok(out)
 }
 
 /// Pack and upload one or more Windows `.pdb` files, keyed by their debug id.
@@ -1161,6 +1155,7 @@ pub(crate) fn discover_dsyms(
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for p in paths {
+        scan::check_root_statable(p)?;
         // Explicit `.dSYM` bundle — trust it as-is (even if the DWARF subdir
         // is missing, so the caller gets a clear identify error later rather
         // than a silent skip).
@@ -4737,41 +4732,9 @@ mod symlink_policy_tests {
         let (_tmp, root) = tree("mapping.txt");
         let found =
             discover_mappings(std::slice::from_ref(&root), &ExtraSuffixes::default()).unwrap();
-        // A directory symlink is not descended; a link to a file inside the root is the same
-        // file as its target, reported once (as the real path); a link out of the root is not
-        // read at all (a checkout must not be able to point the upload at, say, a secrets file).
+        // File symlinks are not read (a checkout must not be able to point the upload at, say, a
+        // secrets file), and a directory symlink is not descended.
         assert_eq!(names(found, &root), vec!["real/mapping.txt"]);
-    }
-
-    #[test]
-    fn explicit_sourcemaps_are_never_swapped_for_another_name_of_the_same_file() {
-        let (_tmp, root) = tree("app.js.map");
-        let link = root.join("linked/app.js.map");
-        let found = discover_sourcemaps(&[link.clone(), root], &ExtraSuffixes::default()).unwrap();
-        let named: Vec<_> = found
-            .iter()
-            .filter(|c| c.path.ends_with("app.js.map"))
-            .collect();
-        assert_eq!(named.len(), 1, "{found:?}");
-        assert!(named[0].explicit && named[0].path == link, "{found:?}");
-    }
-
-    #[test]
-    fn a_link_into_another_root_counts_once() {
-        // `il2cpp-linemap` reads links wherever they point, so it is where one file can be reached
-        // under two roots.
-        let name = "LineNumberMappings.json";
-        let tmp = tempfile::tempdir().unwrap();
-        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
-        std::fs::create_dir_all(&a).unwrap();
-        std::fs::create_dir_all(&b).unwrap();
-        std::fs::write(b.join(name), b"{}").unwrap();
-        symlink(b.join(name), a.join(name)).unwrap();
-        let found =
-            crate::symbols::il2cpp_linemap::discover(&[a, b.clone()], &ExtraSuffixes::default())
-                .unwrap();
-        let paths: Vec<_> = found.into_iter().map(|c| c.json_path).collect();
-        assert_eq!(paths, vec![b.join(name)]);
     }
 
     #[test]
@@ -4787,6 +4750,7 @@ mod symlink_policy_tests {
 
     #[test]
     fn il2cpp_symlink_policy() {
+        // `il2cpp-linemap` has always read file symlinks wherever they point.
         let (_tmp, root) = tree("LineNumberMappings.json");
         let found = crate::symbols::il2cpp_linemap::discover(
             std::slice::from_ref(&root),
@@ -4796,6 +4760,7 @@ mod symlink_policy_tests {
         assert_eq!(
             names(found.into_iter().map(|b| b.json_path), &root),
             vec![
+                "linked/LineNumberMappings.json",
                 "real/LineNumberMappings.json",
                 "solo/LineNumberMappings.json"
             ]
