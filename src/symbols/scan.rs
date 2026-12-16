@@ -114,13 +114,16 @@ pub fn unreadable_root(root: &Path, e: &std::io::Error) -> anyhow::Error {
     input_not_found(format!("cannot read {}: {e}", root.display()))
 }
 
-/// Reject a root whose existence cannot be determined. `is_file()` / `is_dir()` are `false` both
-/// for a path that is not there and for one the process may not stat (a parent without search
+/// Reject a root the process is DENIED access to. `is_file()` / `is_dir()` are `false` both for a
+/// path that is not there and for one the process may not stat (a parent without search
 /// permission), so a caller that skips "not a file or directory" would skip a denied root and
-/// carry on with a partial set. Only `NotFound` is "missing"; anything else is an error.
+/// carry on with a partial set. Every other failure (not there, a path through a file, a symlink
+/// loop) keeps the callers' skip-with-a-warning.
 pub fn check_root_statable(root: &Path) -> anyhow::Result<()> {
     match std::fs::metadata(root) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(unreadable_root(root, &e)),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(unreadable_root(root, &e))
+        }
         _ => Ok(()),
     }
 }
