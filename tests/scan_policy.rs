@@ -48,7 +48,14 @@ fn upload(kind: &str, extra: &[&str], flags: &[&str], input: &Path) -> std::proc
         "--dry-run",
     ]);
     c.args(extra).args(flags).arg(input);
-    c.output().unwrap()
+    let out = c.output().unwrap();
+    // `debug-files upload` defines no stdout result: a scan diagnostic there would break callers.
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must stay empty: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    out
 }
 
 fn code(out: &std::process::Output) -> i32 {

@@ -61,7 +61,10 @@ pub fn walk(
     std::fs::read_dir(root)?;
     // Listable is not searchable: a root with read but no execute permission (mode 0644) lists its
     // names yet fails every `stat` below it, so each subdirectory would be warn-skipped and the
-    // scan would read as empty. Statting `root/.` needs search permission on the root.
+    // scan would read as empty. Statting `root/.` needs search permission on the root. Unix only:
+    // Windows has no read-without-search mode, and a verbatim `\\?\` root is passed to the
+    // filesystem without path normalization, so a literal `.` there names nothing.
+    #[cfg(unix)]
     std::fs::metadata(root.join("."))?;
 
     Ok(WalkDir::new(root)
