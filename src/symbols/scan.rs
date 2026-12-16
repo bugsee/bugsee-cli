@@ -96,23 +96,39 @@ pub fn files(
     on_error: OnError,
     links: Links,
 ) -> std::io::Result<impl Iterator<Item = std::io::Result<DirEntry>>> {
-    let canonical_root = match links {
-        Links::WithinRoot => Some(std::fs::canonicalize(root)?),
-        Links::Anywhere => None,
-    };
-    Ok(walk(root, on_error)?.filter(move |entry| {
+    files_with(root, on_error, links, |p| std::fs::canonicalize(p))
+}
+
+/// [`files`] with the canonicalizer injected, so a volume where it fails can be tested.
+///
+/// The root is canonicalized lazily, on the first file symlink: a tree with no links never needs
+/// it, and on some Windows volumes (RAM disks, shared-folder file systems) `canonicalize` fails
+/// on a perfectly readable tree. Only [`walk`]'s `read_dir` decides that a root is unreadable. A
+/// link whose root or target cannot be canonicalized cannot be shown to be inside the root, so it
+/// is treated as outside it.
+fn files_with(
+    root: &Path,
+    on_error: OnError,
+    links: Links,
+    canonicalize: impl Fn(&Path) -> std::io::Result<PathBuf>,
+) -> std::io::Result<impl Iterator<Item = std::io::Result<DirEntry>>> {
+    let root = root.to_path_buf();
+    let canonical_root: std::cell::OnceCell<Option<PathBuf>> = std::cell::OnceCell::new();
+    Ok(walk(&root, on_error)?.filter(move |entry| {
         let Ok(entry) = entry else { return true };
         if !is_file_like(entry) {
             return false;
         }
-        if !entry.file_type().is_symlink() {
+        if !entry.file_type().is_symlink() || links == Links::Anywhere {
             return true;
         }
-        let Some(canonical_root) = &canonical_root else {
-            return true;
-        };
-        let target = std::fs::canonicalize(entry.path());
-        if target.as_ref().is_ok_and(|t| t.starts_with(canonical_root)) {
+        let target = canonicalize(entry.path());
+        let inside = canonical_root
+            .get_or_init(|| canonicalize(&root).ok())
+            .as_ref()
+            .zip(target.as_ref().ok())
+            .is_some_and(|(root, target)| target.starts_with(root));
+        if inside {
             return true;
         }
         // `debug`, not `warn`: this runs before the caller's name match, so a tree full of
@@ -338,6 +354,54 @@ mod tests {
         }
         lock(&root, 0o755);
         lock(&root.join("locked"), 0o755);
+    }
+
+    /// A volume where `canonicalize` fails must not turn a readable tree into an error: files are
+    /// still found, and only a symlink (which cannot be shown to be inside the root) is skipped.
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_canonicalize_does_not_fail_a_readable_tree() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        touch(&root, "real/a.txt");
+        symlink(root.join("real/a.txt"), root.join("link.txt")).unwrap();
+        let broken = |_: &Path| -> std::io::Result<PathBuf> {
+            Err(std::io::Error::other("canonicalize unsupported here"))
+        };
+        let got: Vec<_> = files_with(&root, OnError::Fail, Links::WithinRoot, broken)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rel(&root, got), ["real/a.txt"]);
+        // `Anywhere` never needs it.
+        let got: Vec<_> = files_with(&root, OnError::Fail, Links::Anywhere, broken)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rel(&root, got), ["link.txt", "real/a.txt"]);
+        // A tree without links never canonicalizes anything, not even the root.
+        let plain = tmp.path().join("plain");
+        touch(&plain, "a/b.txt");
+        let calls = std::cell::Cell::new(0);
+        let counting = |p: &Path| {
+            calls.set(calls.get() + 1);
+            std::fs::canonicalize(p)
+        };
+        let got: Vec<_> = files_with(&plain, OnError::Fail, Links::WithinRoot, counting)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rel(&plain, got), ["a/b.txt"]);
+        assert_eq!(calls.get(), 0);
+        // An unreadable root is still `walk`'s `read_dir` failing, not canonicalize's.
+        assert!(files_with(
+            &tmp.path().join("gone"),
+            OnError::Fail,
+            Links::WithinRoot,
+            broken
+        )
+        .is_err());
     }
 
     #[cfg(unix)]
