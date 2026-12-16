@@ -59,6 +59,10 @@ pub fn walk(
     // Listing the root up front is what separates "unreadable" from "empty":
     // `WalkDir` reports a root it cannot list as one more skippable entry error.
     std::fs::read_dir(root)?;
+    // Listable is not searchable: a root with read but no execute permission (mode 0644) lists its
+    // names yet fails every `stat` below it, so each subdirectory would be warn-skipped and the
+    // scan would read as empty. Statting `root/.` needs search permission on the root.
+    std::fs::metadata(root.join("."))?;
 
     Ok(WalkDir::new(root)
         .follow_links(false)
@@ -284,9 +288,13 @@ mod tests {
             .unwrap()
             .any(|e| e.is_err()));
 
-        lock(&root, 0o000);
-        for on_error in [OnError::Fail, OnError::Warn] {
-            assert!(walk(&root, on_error).is_err(), "{on_error:?}");
+        // No access at all (0000), and listable-but-not-searchable (0644, 0444): a root where
+        // `read_dir` succeeds yet everything below fails must not read as an empty scan either.
+        for mode in [0o000, 0o644, 0o444] {
+            lock(&root, mode);
+            for on_error in [OnError::Fail, OnError::Warn] {
+                assert!(walk(&root, on_error).is_err(), "{mode:o} {on_error:?}");
+            }
         }
         lock(&root, 0o755);
         lock(&root.join("locked"), 0o755);

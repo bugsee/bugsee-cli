@@ -134,15 +134,21 @@ fn allow_empty_does_not_swallow_a_missing_root() {
     assert_eq!(code(&out), NOT_FOUND, "{}", stderr(&out));
 }
 
-/// A directory the process may not list. Skipped where permissions do not bite (running as root,
-/// or a filesystem without POSIX modes).
+/// Modes that make a root unusable: no access at all, and listable but not searchable (read
+/// without execute: the names list, every `stat` below fails).
 #[cfg(unix)]
-fn unreadable_root(root: &Path) -> Option<PathBuf> {
+const LOCKED_MODES: [u32; 2] = [0o000, 0o644];
+
+/// A directory the process may not use, with `inner/` below it. Skipped where permissions do not
+/// bite (running as root, or a filesystem without POSIX modes): it is checked by reading
+/// `inner`, which any such mode must refuse.
+#[cfg(unix)]
+fn unreadable_root(root: &Path, mode: u32) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    let dir = root.join("locked");
+    let dir = root.join(format!("locked-{mode:o}"));
     std::fs::create_dir_all(dir.join("inner")).unwrap();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
-    if std::fs::read_dir(&dir).is_ok() {
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    if std::fs::metadata(dir.join("inner")).is_ok() {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         return None;
     }
@@ -155,43 +161,53 @@ fn unlock(dir: &Path) {
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// An unreadable root is a failure the caller can act on, never an "empty" build.
+/// An unusable root is a failure the caller can act on, never an "empty" build: for a root with no
+/// access at all (0000) and for one that lists but cannot be searched (0644).
 #[cfg(unix)]
 #[test]
 fn an_unreadable_root_fails() {
-    let tmp = tempfile::tempdir().unwrap();
-    let Some(dir) = unreadable_root(tmp.path()) else {
-        return;
-    };
-    for (kind, extra) in TYPES {
-        let out = upload(kind, extra, &[], &dir);
-        // ELF reports an unreadable directory as invalid input (11) rather than not found (10);
-        // that is the code its integrators already see.
-        let want = if *kind == "elf" { INVALID } else { NOT_FOUND };
-        assert_eq!(code(&out), want, "{kind}: {}", stderr(&out));
-        // Named as unreadable, not "nothing found": the old walkers read it as empty.
-        let msg = stderr(&out);
-        assert!(
-            msg.contains("cannot read") || msg.contains("cannot scan"),
-            "{kind}: {msg}"
-        );
+    for mode in LOCKED_MODES {
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(dir) = unreadable_root(tmp.path(), mode) else {
+            return;
+        };
+        for (kind, extra) in TYPES {
+            let out = upload(kind, extra, &[], &dir);
+            // ELF reports an unreadable directory as invalid input (11) rather than not found
+            // (10); that is the code its integrators already see.
+            let want = if *kind == "elf" { INVALID } else { NOT_FOUND };
+            assert_eq!(code(&out), want, "{mode:o} {kind}: {}", stderr(&out));
+            // Named as unreadable, not "nothing found": the old walkers read it as empty.
+            let msg = stderr(&out);
+            assert!(
+                msg.contains("cannot read") || msg.contains("cannot scan"),
+                "{mode:o} {kind}: {msg}"
+            );
+        }
+        unlock(&dir);
     }
-    unlock(&dir);
 }
 
 /// `--allow-empty` must not turn an unreadable root into a green build: nothing was scanned, so
-/// nothing can be called empty.
+/// nothing can be called empty. The 0644 root is the sharp case: it lists, but every directory
+/// below it fails, so a scan that only checked the listing would read as empty and exit 0.
 #[cfg(unix)]
 #[test]
 fn allow_empty_does_not_swallow_an_unreadable_root() {
-    let tmp = tempfile::tempdir().unwrap();
-    let Some(dir) = unreadable_root(tmp.path()) else {
-        return;
-    };
-    let out = upload("sourcemaps", &[], &["--allow-empty"], &dir);
-    assert_eq!(code(&out), NOT_FOUND, "{}", stderr(&out));
-    assert!(stderr(&out).contains("cannot read"), "{}", stderr(&out));
-    unlock(&dir);
+    for mode in LOCKED_MODES {
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(dir) = unreadable_root(tmp.path(), mode) else {
+            return;
+        };
+        let out = upload("sourcemaps", &[], &["--allow-empty"], &dir);
+        assert_eq!(code(&out), NOT_FOUND, "{mode:o}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("cannot read"),
+            "{mode:o}: {}",
+            stderr(&out)
+        );
+        unlock(&dir);
+    }
 }
 
 /// A root the process may not even stat (its parent denies search) is an error, not a missing
@@ -199,22 +215,24 @@ fn allow_empty_does_not_swallow_an_unreadable_root() {
 #[cfg(unix)]
 #[test]
 fn a_root_that_cannot_be_statted_fails_rather_than_being_skipped() {
-    let tmp = tempfile::tempdir().unwrap();
-    let Some(dir) = unreadable_root(tmp.path()) else {
-        return;
-    };
-    let inner = dir.join("inner");
-    for (kind, extra) in TYPES {
-        if matches!(*kind, "sourcemaps" | "elf" | "portable-pdb") {
-            continue; // these already pre-check the path and fail
+    for mode in LOCKED_MODES {
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(dir) = unreadable_root(tmp.path(), mode) else {
+            return;
+        };
+        let inner = dir.join("inner");
+        for (kind, extra) in TYPES {
+            if matches!(*kind, "sourcemaps" | "elf" | "portable-pdb") {
+                continue; // these already pre-check the path and fail
+            }
+            let out = upload(kind, extra, &[], &inner);
+            assert_eq!(code(&out), NOT_FOUND, "{mode:o} {kind}: {}", stderr(&out));
+            assert!(
+                stderr(&out).contains("cannot read"),
+                "{mode:o} {kind}: {}",
+                stderr(&out)
+            );
         }
-        let out = upload(kind, extra, &[], &inner);
-        assert_eq!(code(&out), NOT_FOUND, "{kind}: {}", stderr(&out));
-        assert!(
-            stderr(&out).contains("cannot read"),
-            "{kind}: {}",
-            stderr(&out)
-        );
+        unlock(&dir);
     }
-    unlock(&dir);
 }
