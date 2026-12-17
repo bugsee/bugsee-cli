@@ -23,7 +23,11 @@ pub mod xcode_ipa;
     about = "Bugsee CLI — symbol collection, conversion, and upload.",
     long_about = "Cross-platform tool that collects debug information files \
                   (dSYM, ELF, PE/PDB, Portable PDB, Breakpad, R8/ProGuard, JS sourcemaps), \
-                  normalizes them to a debug-id keyed format, and uploads them to Bugsee."
+                  normalizes them to a debug-id keyed format, and uploads them to Bugsee.",
+    after_long_help = "\
+TLS trust (network commands): the OS certificate store plus the bundled roots.\n\
+SSL_CERT_FILE / SSL_CERT_DIR name PEM roots that are used INSTEAD of the OS store\n\
+when they yield a certificate. A certificate failure ends with a hint naming them."
 )]
 pub struct Cli {
     /// Bugsee API endpoint (defaults to https://api.bugsee.com).

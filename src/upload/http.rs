@@ -202,7 +202,7 @@ where
                 // it so neither leaks into the error string (surfaced by `main`
                 // at the DEFAULT level) or the retry warning (also default-level,
                 // and persisted to the daemon log in `xcode post-action`).
-                let e = e.without_url();
+                let e = describe_transport_error(e);
                 if attempt >= policy.max_attempts {
                     return Err(Error::UploadTransport(format!("{what}: {e}")));
                 }
@@ -212,6 +212,50 @@ where
         tokio::time::sleep(policy.backoff(attempt)).await;
         attempt = attempt.saturating_add(1);
     }
+}
+
+/// Longest rendering of a transport error's source chain (bytes, before the hint).
+const TRANSPORT_CHAIN_MAX: usize = 400;
+
+/// What the user can do about an untrusted server certificate; appended only to TLS-looking errors.
+const TLS_HINT: &str = "hint: the server's TLS certificate was not trusted; its CA must be in the \
+OS trust store or in a PEM bundle named by SSL_CERT_FILE / SSL_CERT_DIR (when those are set \
+they are used INSTEAD of the OS store)";
+
+/// Render a transport error for an error line or retry warning: reqwest's own text (URL stripped)
+/// followed by its `source()` chain, which is where the cause lives (`invalid peer certificate:
+/// UnknownIssuer`, `Connection refused`, ...). reqwest's `Display` alone is just "error sending
+/// request". The chain is run through `redact::body_preview`, so a source that echoes a URL, token
+/// or signature cannot leak what `without_url()` was removing; a certificate failure gets a hint
+/// naming `SSL_CERT_FILE` / `SSL_CERT_DIR`.
+pub fn describe_transport_error(e: reqwest::Error) -> String {
+    use std::error::Error as _;
+    let e = e.without_url();
+    render_chain(e.to_string(), e.source())
+}
+
+/// [`describe_transport_error`] over an arbitrary chain (separate so tests can feed hostile ones).
+fn render_chain(top: String, mut src: Option<&(dyn std::error::Error + 'static)>) -> String {
+    let mut chain = String::new();
+    // Bounded: a pathological cycle or very deep chain cannot grow the message.
+    for _ in 0..8 {
+        let Some(c) = src else { break };
+        chain.push_str(": ");
+        chain.push_str(&c.to_string());
+        src = c.source();
+    }
+    let chain = super::redact::body_preview(&chain, TRANSPORT_CHAIN_MAX, &[]);
+    let lower = chain.to_ascii_lowercase();
+    let tls_untrusted = lower.contains("certificate")
+        || lower.contains("unknownissuer")
+        || lower.contains("unknown issuer");
+    let mut out = format!("{top}{chain}");
+    if tls_untrusted {
+        out.push_str(" (");
+        out.push_str(TLS_HINT);
+        out.push(')');
+    }
+    out
 }
 
 /// Redact secrets from a URL before it goes to a log field.
@@ -434,6 +478,82 @@ mod tests {
     use super::*;
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[derive(Debug)]
+    struct Link(String, Option<Box<Link>>);
+    impl std::fmt::Display for Link {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+    impl std::error::Error for Link {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1.as_deref().map(|l| l as _)
+        }
+    }
+
+    #[test]
+    fn chain_is_appended_in_order() {
+        let e = Link(
+            "client error (Connect)".into(),
+            Some(Box::new(Link("Connection refused".into(), None))),
+        );
+        assert_eq!(
+            render_chain("error sending request".into(), Some(&e)),
+            "error sending request: client error (Connect): Connection refused"
+        );
+        assert_eq!(render_chain("x".into(), None), "x");
+    }
+
+    #[test]
+    fn chain_cannot_leak_urls_tokens_or_signatures_and_stays_bounded() {
+        let hostile = Link(
+            "GET https://h.example/v2/apps/k3ytoken/builds?X-Amz-Signature=sigsig failed; \
+             Authorization: Bearer abcdefgh12345678 api_key=topsecret \
+             AKIAIOSFODNN7EXAMPLE1234 \u{1b}[31mred"
+                .into(),
+            Some(Box::new(Link("x".repeat(5000), None))),
+        );
+        let out = render_chain("error sending request".into(), Some(&hostile));
+        for secret in [
+            "k3ytoken",
+            "sigsig",
+            "X-Amz",
+            "abcdefgh",
+            "topsecret",
+            "AKIAIOSFODNN7",
+            "\u{1b}",
+        ] {
+            assert!(!out.contains(secret), "{secret} leaked: {out}");
+        }
+        assert!(!out.contains('\n'));
+        assert!(
+            out.len() < TRANSPORT_CHAIN_MAX + 40,
+            "unbounded: {}",
+            out.len()
+        );
+    }
+
+    #[test]
+    fn a_cycle_free_deep_chain_is_cut_off() {
+        let mut l = Link("leaf".into(), None);
+        for i in 0..50 {
+            l = Link(format!("l{i}"), Some(Box::new(l)));
+        }
+        let out = render_chain("top".into(), Some(&l));
+        assert!(!out.contains("leaf"), "{out}");
+    }
+
+    #[test]
+    fn only_certificate_failures_get_the_hint() {
+        let cert = Link("invalid peer certificate: UnknownIssuer".into(), None);
+        let out = render_chain("error sending request".into(), Some(&cert));
+        assert!(out.contains("UnknownIssuer"), "{out}");
+        assert!(out.contains("SSL_CERT_FILE"), "{out}");
+        let refused = Link("Connection refused".into(), None);
+        let out = render_chain("error sending request".into(), Some(&refused));
+        assert!(!out.contains("SSL_CERT_FILE"), "{out}");
+    }
 
     async fn put_streamed(
         server: &MockServer,

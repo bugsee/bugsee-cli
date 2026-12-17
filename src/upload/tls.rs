@@ -334,6 +334,32 @@ mod tests {
             .unwrap()
     }
 
+    /// The user-visible failure for an untrusted server certificate: the cause and the remedy, not
+    /// just "error sending request", and never the URL it was sent to.
+    #[tokio::test]
+    async fn an_untrusted_certificate_error_names_the_cause_and_the_remedy() {
+        let ca = test_ca();
+        let url = serve(ca.server_config.clone()).await;
+        let url = format!("{url}v2/apps/k3ytoken/builds?X-Amz-Signature=sigsig");
+        let client = client_with(env_roots(None, None));
+        let policy = crate::upload::http::RetryPolicy {
+            max_attempts: 1,
+            ..Default::default()
+        };
+        let err = crate::upload::http::send_with_retry(policy, "probe", true, || client.get(&url))
+            .await
+            .expect_err("an unknown CA must fail");
+        assert!(matches!(err, crate::error::Error::UploadTransport(_)));
+        let shown = err.to_string();
+        assert!(shown.starts_with("upload failed: probe: "), "{shown}");
+        assert!(shown.contains("UnknownIssuer"), "{shown}");
+        assert!(shown.contains("SSL_CERT_FILE"), "{shown}");
+        assert!(shown.contains("SSL_CERT_DIR"), "{shown}");
+        for secret in ["k3ytoken", "sigsig", "X-Amz", "/v2/apps"] {
+            assert!(!shown.contains(secret), "{secret} leaked: {shown}");
+        }
+    }
+
     #[tokio::test]
     async fn custom_ca_is_rejected_without_the_bundle_and_accepted_with_it() {
         let ca = test_ca();

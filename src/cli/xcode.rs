@@ -100,7 +100,8 @@ Size-check build gate (deliberately fails the build; only with --force-foregroun
   BUGSEE_SIZE_CHECK_FAIL_BYTES          Fail (exit 40) if it grew >= this many bytes.
 
 The app token and endpoint come from --app-token / --endpoint (or BUGSEE_APP_TOKEN /
-BUGSEE_ENDPOINT). In background mode the daemon's log goes to $PROJECT_TEMP_DIR/bugsee-cli.log.";
+BUGSEE_ENDPOINT). TLS trust comes from the OS certificate store, or from the PEM roots in
+SSL_CERT_FILE / SSL_CERT_DIR when set (used INSTEAD of the OS store). In background mode the daemon's log goes to $PROJECT_TEMP_DIR/bugsee-cli.log.";
 
 const UPLOAD_DSYMS_ENV_HELP: &str = "\
 Environment variables (read from the Xcode build environment):
@@ -125,6 +126,9 @@ Environment variables (read from the Xcode build environment):
                            this; falls back to the system temp dir.
   BUGSEE_APP_TOKEN         App token (or pass --app-token).
   BUGSEE_ENDPOINT          API endpoint (or pass --endpoint).
+  SSL_CERT_FILE / SSL_CERT_DIR
+                           PEM roots to trust INSTEAD of the OS certificate
+                           store (e.g. a TLS-intercepting proxy's CA).
 
 Exit codes:
 
