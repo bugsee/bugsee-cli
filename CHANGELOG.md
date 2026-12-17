@@ -16,6 +16,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `elf` and `il2cpp-linemap`. A root that cannot even be stat'ed (a parent denying search) now fails with
   exit 10 for `proguard`, `pdb`, `dsym` and `il2cpp-linemap` instead of being skipped with a warning. An unreadable entry below the root is now logged
   as a warning (`elf` and `portable-pdb` still fail). `rust` discovery keeps its own walker.
+  `xcode upload-dsyms` follows the same rule for a `DWARF_DSYM_FOLDER_PATH` that lists but is not
+  searchable (mode 0644): with a `.dSYM` inside it still exits 11 with the
+  `ENABLE_USER_SCRIPT_SANDBOXING` hint (as in 0.9.0); with no `.dSYM` it now exits 11 with that hint
+  instead of 0. Every other `upload-dsyms` outcome is unchanged (#151).
 
 ### Security
 - **Response bodies and request URLs no longer leak the app token, API keys or presigned query strings (#137).**
@@ -129,7 +133,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   build-info bundle is switched off: it also requests the per-sidecar uploads and PUTs gzipped sidecars to
   them (also as a fallback if the bundle PUT fails), and warns when a supplied sidecar cannot be uploaded.
 - **`build baseline` / `build size-check` / `xcode post-action` baseline request sends the `X-Bugsee-Uploader: cli` header (#146).**
-  The baseline GET was the one request without the telemetry header.
+  The baseline GET was one of two requests without the telemetry header; the other, the `upload build
+  --chunked` `GET .../builds/chunk-options`, now sends it too (#151). Storage PUTs to presigned URLs
+  deliberately carry no Bugsee header.
 - **A size-check percent threshold below 1e-12 is rejected instead of firing on any growth (#146).** The
   gate resolves 12 fractional digits, so e.g. `--fail-pct 1e-13` truncated to 0 and failed on any growth
   ("exceeds fail threshold 0.0%"). `build size-check --warning-pct/--fail-pct` now exit 20 and

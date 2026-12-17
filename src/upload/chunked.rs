@@ -140,8 +140,12 @@ async fn get_chunk_options(
 ) -> Result<ChunkOptions> {
     let url = builds_url(endpoint, app_token, "/chunk-options");
     // Idempotent GET — safe to retry on transport AND retriable status.
-    let resp =
-        http::send_with_retry(policy, "chunk-options GET", true, || client.get(&url)).await?;
+    let resp = http::send_with_retry(policy, "chunk-options GET", true, || {
+        client
+            .get(&url)
+            .header(http::TELEMETRY_HEADER, http::TELEMETRY_VALUE)
+    })
+    .await?;
     let status = resp.status();
     let text = resp.text().await.map_err(|e| {
         Error::UploadTransport(format!("reading chunk-options: {}", e.without_url()))
@@ -518,6 +522,7 @@ mod tests {
 
         Mock::given(method("GET"))
             .and(path("/v2/apps/TKN/builds/chunk-options"))
+            .and(header("X-Bugsee-Uploader", "cli"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "ok": true, "result": { "chunk_size": 4, "max_chunks": 100 }
             })))

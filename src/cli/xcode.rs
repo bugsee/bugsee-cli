@@ -1540,6 +1540,21 @@ async fn upload_dsyms_strict(
         .into());
     }
 
+    // Listable but not searchable (mode 0644): the names list, nothing below can be statted, and
+    // `symbols::scan` would fail it with a bare "Permission denied" (exit 10, no hint). Stat
+    // `folder/.` (needs search permission) so the sandbox hint fires first, as exit 11 with or
+    // without a `.dSYM` inside. Unix only: Windows has no read-without-search mode.
+    #[cfg(unix)]
+    if let Err(e) = std::fs::metadata(folder.join(".")) {
+        return Err(input_invalid(format!(
+            "cannot search the dSYM folder {}: {e} — if this is a Run Script build \
+             phase, Xcode 15+ defaults ENABLE_USER_SCRIPT_SANDBOXING to YES, which \
+             blocks it; set it to NO on the target, or declare the folder in the \
+             phase's input file lists",
+            folder.display(),
+        )));
+    }
+
     let candidates =
         debug_files::discover_dsyms(std::slice::from_ref(&folder), &ExtraSuffixes::default())?;
 
