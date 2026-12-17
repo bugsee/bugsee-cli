@@ -91,19 +91,21 @@ fn env_truthy(env: &HashMap<String, String>, key: &str) -> bool {
 }
 
 /// Parse a positive, finite float env var; `None` when unset / empty / malformed
-/// / `<= 0` / non-finite. Mirrors the agent's `parse_float` (which rejects NaN
+/// / `<= 0` / non-finite / below [`MIN_PCT`] (that one with a warning). Mirrors the agent's `parse_float` (which rejects NaN
 /// and ±Inf so a threshold can't be silently un-triggerable).
 fn parse_pos_float(env: &HashMap<String, String>, key: &str) -> Option<f64> {
     let raw = env.get(key)?;
     if raw.is_empty() {
         return None;
     }
-    let v: f64 = raw.trim().parse().ok()?;
-    if v.is_finite() && v > 0.0 {
-        Some(v)
-    } else {
-        None
+    if is_sub_resolution_pct(raw) {
+        // Below the gate's resolution it would truncate to 0% and fire on any
+        // growth; treat it like any other unusable value (gate disabled), loudly.
+        tracing::warn!("{key}={raw} is below the minimum {MIN_PCT} percent; ignoring it");
+        return None;
     }
+    let v: f64 = raw.trim().parse().ok()?;
+    (v.is_finite() && v > 0.0).then_some(v)
 }
 
 /// Parse a positive integer env var; `None` when unset / empty / malformed /
@@ -159,6 +161,32 @@ pub fn format_pct(p: f64) -> String {
     }
 }
 
+/// Fractional decimal digits [`reaches_pct`] honours.
+const MAX_FRAC_DIGITS: usize = 12;
+
+/// Smallest percent threshold the gate can represent (`10^-MAX_FRAC_DIGITS`).
+/// A smaller positive value would truncate to 0 and fire on any growth, so
+/// callers reject it instead.
+pub const MIN_PCT: f64 = 1e-12;
+
+/// Whether `raw` is a positive number below [`MIN_PCT`], including one that
+/// underflows `f64` to 0.0 (`1e-999`): a nonzero mantissa distinguishes it from
+/// a genuine zero (`0`, `0e-999`), which disables the threshold. A negative
+/// value (`-1e-999` included) is never sub-resolution; it disables as before.
+pub fn is_sub_resolution_pct(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.starts_with('-') {
+        return false;
+    }
+    match t.parse::<f64>() {
+        Ok(v) if v.is_finite() && v < MIN_PCT => t
+            .split(['e', 'E'])
+            .next()
+            .is_some_and(|m| m.bytes().any(|b| (b'1'..=b'9').contains(&b))),
+        _ => false,
+    }
+}
+
 /// Inclusive percent gate: `delta_bytes * 100 >= pct * baseline`, evaluated in
 /// exact integer math on the threshold's shortest decimal form. Comparing the
 /// derived `delta / base * 100` rounds (29% of 10000 -> 12900 gives
@@ -169,7 +197,6 @@ pub fn format_pct(p: f64) -> String {
 /// as u128. Up to 12 fractional digits are honoured (further digits are
 /// truncated); a threshold too large to represent saturates and never fires.
 fn reaches_pct(delta_bytes: i64, baseline_size: u64, pct: f64) -> bool {
-    const MAX_FRAC_DIGITS: usize = 12;
     let text = pct.to_string();
     let (int_part, frac_part) = text.split_once('.').unwrap_or((text.as_str(), ""));
     let frac = &frac_part[..frac_part.len().min(MAX_FRAC_DIGITS)];
@@ -401,7 +428,10 @@ pub async fn lookup_baseline(
         Err(e) => return Lookup::Unavailable(e),
     };
     let resp = match http::send_with_retry(policy, "size-check baseline lookup", true, || {
-        client.get(&url).query(&query)
+        client
+            .get(&url)
+            .header(http::TELEMETRY_HEADER, http::TELEMETRY_VALUE)
+            .query(&query)
     })
     .await
     {
@@ -760,6 +790,40 @@ mod tests {
     }
 
     #[test]
+    fn sub_resolution_env_pct_is_ignored_not_zero() {
+        // 1e-13 used to truncate to 0% and fire on any growth.
+        let env = env_of(&[
+            ("BUGSEE_SIZE_CHECK_FAIL_PCT", "0.0000000000001"),
+            ("BUGSEE_SIZE_CHECK_WARNING_PCT", "1e-20"),
+        ]);
+        let t = resolve_thresholds(&env);
+        assert_eq!(t.fail_pct, None);
+        assert_eq!(t.warning_pct, None);
+        assert_eq!(evaluate(1001, 1000, &t).0, Verdict::Pass);
+        // An underflow to 0.0 is sub-resolution too; a genuine zero is not.
+        for (raw, sub) in [
+            ("1e-999", true),
+            ("+1e-999", true),
+            ("0.0001e-999", true),
+            ("0", false),
+            ("0.0", false),
+            ("0e-999", false),
+            ("-1e-999", false),
+            ("-5", false),
+            ("1e-12", false),
+            ("inf", false),
+            ("abc", false),
+        ] {
+            assert_eq!(is_sub_resolution_pct(raw), sub, "{raw}");
+        }
+        let env = env_of(&[("BUGSEE_SIZE_CHECK_FAIL_PCT", "1e-999")]);
+        assert_eq!(resolve_thresholds(&env).fail_pct, None);
+        // The smallest representable value is still honoured.
+        let env = env_of(&[("BUGSEE_SIZE_CHECK_FAIL_PCT", "0.000000000001")]);
+        assert_eq!(resolve_thresholds(&env).fail_pct, Some(1e-12));
+    }
+
+    #[test]
     fn fail_pct_triggers_fail() {
         // +20% growth vs a 10% fail threshold.
         let t = thresholds(Some(10.0), None);
@@ -1039,6 +1103,7 @@ mod tests {
             .and(query_param("package_id", "com.example.app"))
             .and(query_param("format", "ipa"))
             .and(query_param("build_configuration", "Release"))
+            .and(wiremock::matchers::header("X-Bugsee-Uploader", "cli"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "ok": true,
                 "result": { "build": { "artifact_size": 1_000_000, "version": "1.0", "build": "42" } }

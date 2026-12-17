@@ -74,8 +74,8 @@ SSL_CERT_DIR when those yield a certificate) and retries 408,
 const SIZE_CHECK_HELP: &str = "\
 Environment variables (a flag overrides its variable; a variable that is zero,
 negative or malformed disables that gate, while a malformed flag is exit 20):
-  BUGSEE_SIZE_CHECK_WARNING_PCT    warn when growth reaches this percent
-  BUGSEE_SIZE_CHECK_FAIL_PCT       fail when growth reaches this percent
+  BUGSEE_SIZE_CHECK_WARNING_PCT    warn when growth reaches this percent (a value below 1e-12 is ignored)
+  BUGSEE_SIZE_CHECK_FAIL_PCT       fail when growth reaches this percent (a value below 1e-12 is ignored)
   BUGSEE_SIZE_CHECK_WARNING_BYTES  warn when growth reaches this many bytes
   BUGSEE_SIZE_CHECK_FAIL_BYTES     fail when growth reaches this many bytes
 BUGSEE_SIZE_CHECK_ENABLED is not consulted: running this command is the opt-in.
@@ -153,12 +153,14 @@ pub struct SizeCheckArgs {
     artifact_size: Option<u64>,
 
     /// Warn when growth reaches this percent (overrides
-    /// BUGSEE_SIZE_CHECK_WARNING_PCT). Zero or negative disables the gate.
+    /// BUGSEE_SIZE_CHECK_WARNING_PCT). Zero or negative disables the gate;
+    /// a positive value below 1e-12 is rejected (exit 20).
     #[arg(long, allow_hyphen_values = true)]
     warning_pct: Option<String>,
 
     /// Fail when growth reaches this percent (overrides
-    /// BUGSEE_SIZE_CHECK_FAIL_PCT). Zero or negative disables the gate.
+    /// BUGSEE_SIZE_CHECK_FAIL_PCT). Zero or negative disables the gate;
+    /// a positive value below 1e-12 is rejected (exit 20).
     #[arg(long, allow_hyphen_values = true)]
     fail_pct: Option<String>,
 
@@ -385,6 +387,11 @@ fn thresholds_from(a: &SizeCheckArgs, env: &HashMap<String, String>) -> anyhow::
                     if integer { "whole " } else { "" }
                 )));
             }
+            if !integer && size_check::is_sub_resolution_pct(v) {
+                return Err(config_invalid(format!(
+                    "{flag} must not be a positive value below 1e-12 percent, got: {v}"
+                )));
+            }
             env.insert(key.to_string(), v.clone());
         }
     }
@@ -530,6 +537,43 @@ mod tests {
         let mut a = size_args(Some(1100), None);
         a.warning_bytes = Some("50".into());
         run_size(&server, a, &[]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn size_check_rejects_a_sub_resolution_pct_flag() {
+        let server = serve(baseline_body(1000)).await;
+        for v in ["1e-13", "0.0000000000001", "1e-999"] {
+            let err = run_size(&server, size_args(Some(1001), Some(v)), &[])
+                .await
+                .unwrap_err();
+            assert_eq!(code(&err), 20, "{err}");
+            assert!(err.to_string().contains("--fail-pct"), "{err}");
+        }
+        // Zero still disables the gate; the minimum still works.
+        run_size(&server, size_args(Some(1001), Some("0")), &[])
+            .await
+            .unwrap();
+        // A genuine zero, however spelled, still disables the gate.
+        run_size(&server, size_args(Some(1001), Some("0e-999")), &[])
+            .await
+            .unwrap();
+        // The env var below the minimum is ignored (gate off), not a failure.
+        run_size(
+            &server,
+            size_args(Some(1001), None),
+            &[("BUGSEE_SIZE_CHECK_FAIL_PCT", "1e-13")],
+        )
+        .await
+        .unwrap();
+        let err = run_size(&server, size_args(Some(1001), Some("1e-12")), &[])
+            .await
+            .unwrap_err();
+        assert_eq!(code(&err), 40, "{err}");
+        let mut a = size_args(Some(1001), None);
+        a.warning_pct = Some("1e-13".into());
+        let err = run_size(&server, a, &[]).await.unwrap_err();
+        assert_eq!(code(&err), 20, "{err}");
+        assert!(err.to_string().contains("--warning-pct"), "{err}");
     }
 
     #[tokio::test]

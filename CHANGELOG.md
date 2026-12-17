@@ -28,6 +28,29 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (the `/apps/<token>` segment, any query string or fragment, `key=value` credential pairs, long token-like
   runs and the known app token are masked; a server-supplied error `type`/`message` too, and the text is flattened to one line before it is truncated), and
   the HTTP-client error text no longer carries the request URL. Storage-PUT error handling from #136 is unchanged.
+- **Failed storage uploads no longer echo the storage response body (security).** A failed PUT to object
+  storage (artefact, chunk, symbol, build-info and sidecar PUTs) used to put up to 512 bytes of the raw
+  response into the error text (stderr, `sidecar_failures[].reason`; the `--json` `error` added by #135
+  would have carried it too). An S3
+  `SignatureDoesNotMatch` body echoes the presigned query (`X-Amz-Credential`, `X-Amz-Security-Token`,
+  `X-Amz-Signature`) and the signing inputs. The error now carries only the HTTP status, the parsed
+  S3 `<Code>` and a `<Message>` that holds no request data (else just the code; a body with no valid
+  code gives a fixed "storage rejected the upload" text).
+- **`ios-deps` no longer sends credentials embedded in a Swift package URL ([#113]).** The
+  `url` of an SPM dependency (`Package.resolved` `location` / `repositoryURL`) was copied
+  verbatim into `dependencies.json`, so a private-package pin such as
+  `https://<token>@host/org/repo.git` reached the backend. It is now redacted with the build-info
+  contract's URL-redaction algorithm (`sdk/build-info/dependencies.md`, the same rule in every
+  producer): userinfo, query and fragment are dropped and scheme, host, port and path are kept
+  (so OSV `SwiftURL` lookups are unaffected); an scp-style `git@host:org/repo` becomes
+  `ssh://host/org/repo`; local paths and package specifiers (`github:acme/lib`) only lose query
+  and fragment. Anything ambiguous (an `@` after the first slash, such as `/org/pkg@1.0.git`; a
+  `?`/`#`/`\` inside a URL credential; an encoded `@`, `%40`; a control character) is omitted, never
+  guessed: the entry stays, without `url`, and a warning names the package. A Cartfile
+  `git "<url>"` / `binary "<url>"` line, whose URL becomes the dependency `name`/`id`, goes through
+  the same redaction (every origin, including an encoded `user%3Apass%40host/repo`); an
+  unredactable value drops that entry, and a name that is redacted (userinfo or query cut, scp rewritten to `ssh://host/org/repo`) gets a
+  new dependency id once.
 
 ### Fixed
 - **`upload build` no longer reports an in-band rejected registration as `build_registered:true` (#144).**
@@ -63,62 +86,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   first attempt as the baseline (zero growth, silent pass). This holds when the main executable's
   `LC_UUID` is readable; with the random fallback uuid a re-run cannot match its first attempt. `build size-check` already forwards
   `--exclude-uuid`.
-
-### Added
-- **Custom CA bundles: the OS trust store and `SSL_CERT_FILE` / `SSL_CERT_DIR` (#127).** The shared HTTP
-  client trusted only the bundled webpki roots, so every call failed behind a TLS-intercepting corporate
-  proxy. It now also trusts, on top of the bundled roots, the PEM certificates named by
-  `SSL_CERT_FILE` / `SSL_CERT_DIR` when they yield at least one usable certificate, and the OS trust store otherwise (the
-  variables replace the OS store, not the bundled roots; a stale or empty value falls back to the OS store). `update` now uses the same TLS trust
-  configuration. An unreadable or invalid CA file, directory or certificate logs a warning (once per run) naming
-  the path and the CLI continues with the remaining roots. No OpenSSL or native-tls dependency: the OS store is read through
-  `rustls-native-certs` (Keychain, schannel, openssl-probe path discovery).
-- **`upload build --json`: a stable machine-readable outcome (#110).** Prints one JSON object on stdout:
-  `{"build_registered", "build_id", "sidecar_failures":[{"sidecar","reason"}], "dry_run"}`. A build-info
-  sidecar (deps/timings) failure after a successful registration still exits 0 (the build IS registered)
-  and is listed in `sidecar_failures`, so callers such as the JavaScript bundler plugins can tell
-  "registered, sidecar failed" from a failed registration without parsing stderr, and know not to retry
-  (a second registration POST can double-register). Without `--json` stdout is unchanged (the bare build
-  id) and the `build registered` log line stays. `sidecar` is `"dependencies"` or `"timings"`. Since
-  #135 the object is also printed when a step after a successful registration fails (see Fixed); an error
-  before registration prints nothing and exits non-zero.
-- **`build baseline` and `build size-check`: the size check for every artefact format (#121).** The check
-  was reachable only through `xcode post-action` (and hardcoded `format=ipa`), so the JavaScript bundler
-  plugins queried the endpoint with a plain `fetch` and lost the CLI's `HTTP_PROXY`/`HTTPS_PROXY`
-  handling and its retry of 408/429/5xx and transport errors. `build baseline` prints the baseline;
-  `build size-check --artifact-size N` evaluates the `BUGSEE_SIZE_CHECK_*` thresholds (or flags) with the
-  same evaluator and prints a `pass`/`warn`/`fail`/`skipped` verdict (`--json`). Exit 0 for pass, warn and
-  skipped, 40 for fail; an unreachable server is `skipped` (`baseline_unavailable`) and never fails the
-  build unless `--fail-on-error` (21/30/31). `--exclude-uuid` is forwarded to the baseline lookup only
-  when given. `xcode post-action`'s own baseline lookup now also retries (2 attempts, shared with `build`). **New capability: an integrator
-  must raise its minimum CLI version to the release containing it.**
-
-### Security
-- **Failed storage uploads no longer echo the storage response body (security).** A failed PUT to object
-  storage (artefact, chunk, symbol, build-info and sidecar PUTs) used to put up to 512 bytes of the raw
-  response into the error text (stderr, `sidecar_failures[].reason`; the `--json` `error` added by #135
-  would have carried it too). An S3
-  `SignatureDoesNotMatch` body echoes the presigned query (`X-Amz-Credential`, `X-Amz-Security-Token`,
-  `X-Amz-Signature`) and the signing inputs. The error now carries only the HTTP status, the parsed
-  S3 `<Code>` and a `<Message>` that holds no request data (else just the code; a body with no valid
-  code gives a fixed "storage rejected the upload" text).
-- **`ios-deps` no longer sends credentials embedded in a Swift package URL ([#113]).** The
-  `url` of an SPM dependency (`Package.resolved` `location` / `repositoryURL`) was copied
-  verbatim into `dependencies.json`, so a private-package pin such as
-  `https://<token>@host/org/repo.git` reached the backend. It is now redacted with the build-info
-  contract's URL-redaction algorithm (`sdk/build-info/dependencies.md`, the same rule in every
-  producer): userinfo, query and fragment are dropped and scheme, host, port and path are kept
-  (so OSV `SwiftURL` lookups are unaffected); an scp-style `git@host:org/repo` becomes
-  `ssh://host/org/repo`; local paths and package specifiers (`github:acme/lib`) only lose query
-  and fragment. Anything ambiguous (an `@` after the first slash, such as `/org/pkg@1.0.git`; a
-  `?`/`#`/`\` inside a URL credential; an encoded `@`, `%40`; a control character) is omitted, never
-  guessed: the entry stays, without `url`, and a warning names the package. A Cartfile
-  `git "<url>"` / `binary "<url>"` line, whose URL becomes the dependency `name`/`id`, goes through
-  the same redaction (every origin, including an encoded `user%3Apass%40host/repo`); an
-  unredactable value drops that entry, and a name that is redacted (userinfo or query cut, scp rewritten to `ssh://host/org/repo`) gets a
-  new dependency id once.
-
-### Fixed
 - **`ios-deps`: Carthage `git`/`binary` entries use the repo basename as `name`/`id` ([#117], [#130]).**
   `name` (so `id`, the dedupe and build-over-build diff key) was the whole redacted url, so the same
   `Cartfile.resolved` produced different entries with and without the CLI. It is now the last path
@@ -152,7 +119,55 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   displaces a scannable CocoaPods one. The Python agent
   (bugsee-cocoa#365, #368) now matches this CLI for forked/local pods, `Package.resolved` pins and
   Carthage `git` entries that are not a remote `scheme://` origin (kept with no `url` and no `ecosystem`).
-- `upload build` no longer drops `--deps`/`--timings` when the server's build-info bundle is switched off: it also requests the per-sidecar uploads and PUTs gzipped sidecars to them (also as a fallback if the bundle PUT fails), and warns when a supplied sidecar cannot be uploaded. A sidecar failure after a successful registration no longer fails the run or flips `xcode post-action`'s `build_registered` to false; `post-action`'s report gains `sidecar_failures`. (#112)
+- **Behaviour change: `upload build --deps` / `--timings` no longer fails the run when a sidecar upload fails (#112, #119).**
+  A failing build-info bundle PUT used to exit 30/31 with no build id printed (plain `--deps`, no `--json`);
+  a sidecar failure after a successful registration now exits 0, prints the build id on stdout and logs a stderr
+  warning (`--json` lists it in `sidecar_failures`; `xcode post-action`'s report gains `sidecar_failures`
+  and `build_registered` stays true). Integrators on an old version floor get this without opting in: a
+  caller that relied on a non-zero exit to detect a lost deps/timings upload must read the warning or
+  `sidecar_failures` instead. Also: `upload build` no longer drops `--deps`/`--timings` when the server's
+  build-info bundle is switched off: it also requests the per-sidecar uploads and PUTs gzipped sidecars to
+  them (also as a fallback if the bundle PUT fails), and warns when a supplied sidecar cannot be uploaded.
+- **`build baseline` / `build size-check` / `xcode post-action` baseline request sends the `X-Bugsee-Uploader: cli` header (#146).**
+  The baseline GET was the one request without the telemetry header.
+- **A size-check percent threshold below 1e-12 is rejected instead of firing on any growth (#146).** The
+  gate resolves 12 fractional digits, so e.g. `--fail-pct 1e-13` truncated to 0 and failed on any growth
+  ("exceeds fail threshold 0.0%"). `build size-check --warning-pct/--fail-pct` now exit 20 and
+  `xcode post-action --size-check-{warning,fail}-pct` exit 2 (clap) for a positive value below 1e-12. A
+  nonzero value that underflows to 0.0, such as `1e-999`, counts as below 1e-12; `0` and `0e-999` are a
+  genuine zero and still disable that percent threshold (the byte thresholds stay active). The same value in
+  `BUGSEE_SIZE_CHECK_{WARNING,FAIL}_PCT` is ignored (that percent threshold is off; the byte thresholds
+  stay active) with a stderr warning, unless a valid matching flag overrides the variable first, in which
+  case the variable is never parsed and nothing is warned.
+
+### Added
+- **Custom CA bundles: the OS trust store and `SSL_CERT_FILE` / `SSL_CERT_DIR` (#127).** The shared HTTP
+  client trusted only the bundled webpki roots, so every call failed behind a TLS-intercepting corporate
+  proxy. It now also trusts, on top of the bundled roots, the PEM certificates named by
+  `SSL_CERT_FILE` / `SSL_CERT_DIR` when they yield at least one usable certificate, and the OS trust store otherwise (the
+  variables replace the OS store, not the bundled roots; a stale or empty value falls back to the OS store). `update` now uses the same TLS trust
+  configuration. An unreadable or invalid CA file, directory or certificate logs a warning (once per run) naming
+  the path and the CLI continues with the remaining roots. No OpenSSL or native-tls dependency: the OS store is read through
+  `rustls-native-certs` (Keychain, schannel, openssl-probe path discovery).
+- **`upload build --json`: a stable machine-readable outcome (#110).** Prints one JSON object on stdout:
+  `{"build_registered", "build_id", "sidecar_failures":[{"sidecar","reason"}], "dry_run"}`. A build-info
+  sidecar (deps/timings) failure after a successful registration still exits 0 (the build IS registered)
+  and is listed in `sidecar_failures`, so callers such as the JavaScript bundler plugins can tell
+  "registered, sidecar failed" from a failed registration without parsing stderr, and know not to retry
+  (a second registration POST can double-register). Without `--json` stdout is unchanged (the bare build
+  id) and the `build registered` log line stays. `sidecar` is `"dependencies"` or `"timings"`. Since
+  #135 the object is also printed when a step after a successful registration fails (see Fixed); an error
+  before registration prints nothing and exits non-zero.
+- **`build baseline` and `build size-check`: the size check for every artefact format (#121).** The check
+  was reachable only through `xcode post-action` (and hardcoded `format=ipa`), so the JavaScript bundler
+  plugins queried the endpoint with a plain `fetch` and lost the CLI's `HTTP_PROXY`/`HTTPS_PROXY`
+  handling and its retry of 408/429/5xx and transport errors. `build baseline` prints the baseline;
+  `build size-check --artifact-size N` evaluates the `BUGSEE_SIZE_CHECK_*` thresholds (or flags) with the
+  same evaluator and prints a `pass`/`warn`/`fail`/`skipped` verdict (`--json`). Exit 0 for pass, warn and
+  skipped, 40 for fail; an unreachable server is `skipped` (`baseline_unavailable`) and never fails the
+  build unless `--fail-on-error` (21/30/31). `--exclude-uuid` is forwarded to the baseline lookup only
+  when given. `xcode post-action`'s own baseline lookup now also retries (2 attempts, shared with `build`). **New capability: an integrator
+  must raise its minimum CLI version to the release containing it.**
 
 ## [0.9.0] - 2026-11-04
 

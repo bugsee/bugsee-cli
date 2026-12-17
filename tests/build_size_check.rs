@@ -117,6 +117,50 @@ async fn pass_reports_numbers_and_exits_zero() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sub_resolution_pct_is_rejected_as_a_flag_and_ignored_as_an_env_var() {
+    let server = baseline_server(1000).await;
+    for flag in ["--fail-pct", "--warning-pct"] {
+        // 1e-999 underflows f64 to 0.0 but is not a zero.
+        for v in ["1e-13", "1e-999"] {
+            let (code, _, stderr) = run(
+                &server.uri(),
+                &check_with(&["--artifact-size", "1001", flag, v]),
+                &[],
+            )
+            .await;
+            assert_eq!(code, 20, "{flag} {v}: {stderr}");
+            assert!(stderr.contains(flag), "{stderr}");
+        }
+    }
+    // An underflowing env value warns; a genuine zero disables silently.
+    let (code, _, stderr) = run(
+        &server.uri(),
+        &check_with(&["--artifact-size", "1001"]),
+        &[("BUGSEE_SIZE_CHECK_FAIL_PCT", "1e-999")],
+    )
+    .await;
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.contains("below the minimum"), "{stderr}");
+    let (code, _, stderr) = run(
+        &server.uri(),
+        &check_with(&["--artifact-size", "1001"]),
+        &[("BUGSEE_SIZE_CHECK_FAIL_PCT", "0e-999")],
+    )
+    .await;
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!stderr.contains("below the minimum"), "{stderr}");
+    // The same value in the environment turns the gate off, loudly: growth does not fail.
+    let (code, _, stderr) = run(
+        &server.uri(),
+        &check_with(&["--artifact-size", "1001"]),
+        &[("BUGSEE_SIZE_CHECK_FAIL_PCT", "1e-13")],
+    )
+    .await;
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.contains("below the minimum"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warn_exits_zero_with_a_warning_line() {
     let server = baseline_server(1000).await;
     let (code, json, stderr) = run(
