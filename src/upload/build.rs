@@ -613,11 +613,18 @@ pub(crate) fn in_band_rejection(
     if ok_at(value) == Some(true) || ok_at(result) == Some(true) {
         return None;
     }
-    // `"error": null` is "no error" and must not mask a real error in the other position.
+    // `"error": null` (or false / "" / {}) is "no error" and must not mask a real error in the
+    // other position.
+    let real = |e: &&Value| {
+        !(e.is_null()
+            || e.as_bool() == Some(false)
+            || e.as_str() == Some("")
+            || e.as_object().is_some_and(|o| o.is_empty()))
+    };
     let err = value
         .get("error")
-        .filter(|e| !e.is_null())
-        .or_else(|| result.get("error").filter(|e| !e.is_null()));
+        .filter(real)
+        .or_else(|| result.get("error").filter(real));
     let Some(err) = err else {
         if ok_at(value) == Some(false) || ok_at(result) == Some(false) {
             return Some(Error::UploadServer {
@@ -731,7 +738,10 @@ mod tests {
             )
             .await;
             if want == Some("b7") {
-                registered = Some(r.unwrap().build_id);
+                // The id is recorded by `run_inner`; here only the 2xx marker is set.
+                assert_eq!(r.unwrap().build_id, "b7");
+                assert_eq!(registered.as_deref(), Some(""));
+                continue;
             }
             assert_eq!(registered.as_deref(), want);
         }
@@ -748,6 +758,14 @@ mod tests {
         );
         let ok = serde_json::json!({"ok": true, "error": {"type": "X"}});
         assert!(in_band_rejection(&ok, &ok, 200, "TKN").is_none());
+        for empty in [
+            serde_json::json!(false),
+            serde_json::json!(""),
+            serde_json::json!({}),
+        ] {
+            let v = serde_json::json!({"error": empty});
+            assert!(in_band_rejection(&v, &v, 200, "TKN").is_none(), "{v}");
+        }
         let nested = serde_json::json!({"result": {"ok": false}});
         assert!(in_band_rejection(&nested, &nested["result"], 200, "TKN").is_some());
     }

@@ -672,7 +672,13 @@ async fn an_in_band_rejection_registers_nothing_on_either_transport() {
         ),
         (serde_json::json!({"ok": false}), 30, "ok=false"),
     ];
-    for chunked in [true, false] {
+    // (chunked, with --artifact, --json): register-only and plain mode answer the same.
+    for (chunked, with_artifact, json) in [
+        (true, true, true),
+        (false, true, true),
+        (false, false, true),
+        (false, true, false),
+    ] {
         for (body, code, needle) in &cases {
             let server = MockServer::start().await;
             let route = if chunked {
@@ -700,10 +706,13 @@ async fn an_in_band_rejection_registers_nothing_on_either_transport() {
                     "build",
                     "--payload-json",
                     &payload,
-                    "--artifact",
-                    &artifact,
-                    "--json",
                 ];
+                if with_artifact {
+                    args.extend(["--artifact", &artifact]);
+                }
+                if json {
+                    args.push("--json");
+                }
                 if chunked {
                     args.push("--chunked");
                 }
@@ -711,7 +720,7 @@ async fn an_in_band_rejection_registers_nothing_on_either_transport() {
             })
             .await
             .unwrap();
-            let label = format!("chunked={chunked} {body}");
+            let label = format!("chunked={chunked} artifact={with_artifact} json={json} {body}");
             assert_eq!(out.status.code(), Some(*code), "{label}: {out:?}");
             assert!(out.stdout.is_empty(), "{label}: {:?}", out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -722,22 +731,26 @@ async fn an_in_band_rejection_registers_nothing_on_either_transport() {
 }
 
 /// The single-PUT registration follows the same rule as the chunked submit for a 2xx whose body is
-/// unusable: the build may exist, so stdout says `build_registered:true` (do not retry).
+/// unusable: the build may exist, so `--json` says `build_registered:true` (do not retry), also for
+/// register-only; plain mode keeps stdout empty. A proxy page echoing the token never leaks.
 #[tokio::test(flavor = "multi_thread")]
-async fn single_put_json_reports_registered_when_the_2xx_body_is_unusable() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(wm_path("/v2/apps/TKN/builds"))
-        .respond_with(ResponseTemplate::new(200).set_body_string("<html>proxy</html>"))
-        .mount(&server)
-        .await;
-    let tmp = tempfile::tempdir().unwrap();
-    let payload = write(tmp.path(), "p.json", r#"{"uuid":"abc"}"#);
-    let artifact = write(tmp.path(), "app.apk", "bytes");
-    let uri = server.uri();
-    let out = tokio::task::spawn_blocking(move || {
-        cli()
-            .args([
+async fn single_put_reports_registered_when_the_2xx_body_is_unusable() {
+    for (with_artifact, json) in [(true, true), (false, true), (true, false)] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(wm_path("/v2/apps/TKN/builds"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("<html>welcome TKN api_key=zzzzzzzzzz</html>"),
+            )
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let payload = write(tmp.path(), "p.json", r#"{"uuid":"abc"}"#);
+        let artifact = write(tmp.path(), "app.apk", "bytes");
+        let uri = server.uri();
+        let out = tokio::task::spawn_blocking(move || {
+            let mut args = vec![
                 "--app-token",
                 "TKN",
                 "--endpoint",
@@ -746,19 +759,30 @@ async fn single_put_json_reports_registered_when_the_2xx_body_is_unusable() {
                 "build",
                 "--payload-json",
                 &payload,
-                "--artifact",
-                &artifact,
-                "--json",
-            ])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
-    assert_eq!(out.status.code(), Some(30), "{out:?}");
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["build_registered"], true, "{v}");
-    assert!(v["build_id"].is_null(), "{v}");
+            ];
+            if with_artifact {
+                args.extend(["--artifact", &artifact]);
+            }
+            if json {
+                args.push("--json");
+            }
+            cli().env("RUST_LOG", "trace").args(args).output().unwrap()
+        })
+        .await
+        .unwrap();
+        let label = format!("artifact={with_artifact} json={json}: {out:?}");
+        assert_eq!(out.status.code(), Some(30), "{label}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if json {
+            let v: serde_json::Value = serde_json::from_str(&stdout).expect(&label);
+            assert_eq!(v["build_registered"], true, "{label}");
+            assert!(v["build_id"].is_null(), "{label}");
+        } else {
+            assert!(stdout.is_empty(), "{label}");
+        }
+        let all = format!("{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!all.contains("zzzzzzzzzz"), "credential leaked: {all}");
+    }
 }
 
 /// A usable submit answer is unchanged: the success object, id present, no `error`.
