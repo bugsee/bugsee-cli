@@ -357,8 +357,11 @@ carries one object instead:
 A sidecar upload that fails after the build was registered still exits 0 and is listed in
 `sidecar_failures`: the build IS registered, so do not retry. If a later step fails after the build
 registered (for example the artefact PUT), the same object is still printed with `build_registered: true`,
-the `build_id` and an `error` string, and the exit code is non-zero. An error before registration prints
-nothing on stdout and exits non-zero.
+the `build_id` and an `error` string, and the exit code is non-zero. The same goes, on every path (also
+`--chunked` and register-only), for a registration answered 2xx with an unusable body (`build_id` null): the
+build may exist, so do not retry. An error before registration prints nothing on stdout and exits non-zero;
+that includes an error the server reports in-band (HTTP 200 with `ok:false` / an `error`), which created
+nothing: `ApplicationNotFoundError` exits 21, anything else 30.
 
 `--payload-json` is the registration body, written by the producer (the Gradle plugin, the Xcode
 post-action, a bundler plugin) and passed through verbatim apart from the fields the CLI injects:

@@ -25,6 +25,7 @@ use serde_json::{Map, Value};
 use sha1::{Digest, Sha1};
 
 use crate::error::{Error, Result};
+use crate::upload::build;
 use crate::upload::build_info;
 use crate::upload::http::{self, RetryPolicy};
 use crate::upload::redact;
@@ -376,6 +377,13 @@ async fn submit_chunked(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    if build_id.is_empty() {
+        // An error reported in-band (HTTP 200, `ok:false`) created nothing: not registered.
+        if let Some(err) = build::in_band_rejection(&value, result, status.as_u16(), app_token) {
+            *registered = None;
+            return Err(err);
+        }
+    }
     *registered = Some(build_id.clone());
     if build_id.is_empty() {
         // A 2xx without build_id means the worker pipeline has no key — fail
@@ -689,12 +697,28 @@ mod tests {
     }
 
     /// What `registered` says after the final submit, per answer. A 2xx creates the build whatever
-    /// its body holds; anything else (and every step before the submit) leaves it untouched.
+    /// its body holds, unless the body is an in-band rejection (`ok:false` / an `error`); anything else (and every step before the submit) leaves it untouched.
     #[tokio::test]
     async fn submit_reports_registration_per_answer() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        let cases: [(ResponseTemplate, Option<&str>); 6] = [
+        let cases: [(ResponseTemplate, Option<&str>); 9] = [
+            (
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"ok": true, "result": {"error": {"type": "X"}}}),
+                ),
+                Some(""),
+            ),
+            (
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"ok": false, "error": {"type": "ApplicationNotFoundError"}}),
+                ),
+                None,
+            ),
+            (
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": false})),
+                None,
+            ),
             (
                 ResponseTemplate::new(200).set_body_string("<html>ok</html>"),
                 Some(""),

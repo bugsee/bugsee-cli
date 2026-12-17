@@ -202,6 +202,7 @@ async fn run_inner(
             params.endpoint,
             params.app_token,
             &metadata,
+            registered,
         )
         .await?;
         reg.into_parts()
@@ -231,6 +232,7 @@ async fn run_inner(
             params.endpoint,
             params.app_token,
             &metadata,
+            registered,
         )
         .await?;
         // From here the build exists server-side, whatever the artefact step does.
@@ -521,6 +523,7 @@ async fn register_single(
     endpoint: &str,
     app_token: &str,
     metadata: &Map<String, Value>,
+    registered: &mut Option<String>,
 ) -> Result<Registration> {
     let url = build_info::builds_url(endpoint, app_token);
     tracing::debug!(url = %http::redact_url(&url), "POST build registration");
@@ -533,6 +536,11 @@ async fn register_single(
     .await?;
 
     let status = resp.status();
+    if status.is_success() {
+        // A 2xx means the server may have created the build, whatever the body turns out to hold
+        // (same rule as the chunked submit); only an in-band rejection below takes that back.
+        *registered = Some(String::new());
+    }
     let text = resp.text().await.map_err(|e| {
         Error::UploadTransport(format!(
             "reading registration response: {}",
@@ -578,27 +586,78 @@ async fn register_single(
         return Ok(reg);
     }
 
-    // No usable fields — surface a targeted error for a rejected app token.
-    if let Some(err) = result.get("error") {
-        if let Ok(payload) = serde_json::from_value::<ErrorPayload>(err.clone()) {
-            let kind = payload.error_type.as_deref().unwrap_or("unknown");
-            if kind == "ApplicationNotFoundError" {
-                return Err(Error::AppTokenRejected);
-            }
-            let msg = payload.message.unwrap_or_else(|| "(no message)".into());
-            return Err(Error::UploadServer {
-                status: status.as_u16(),
-                message: format!(
-                    "server returned error: type={} message={}",
-                    redact::body_preview(kind, 64, &[app_token]),
-                    redact::body_preview(&msg, 512, &[app_token])
-                ),
-            });
-        }
+    // No usable fields: a rejection reported in-band registered nothing.
+    if let Some(err) = in_band_rejection(&value, result, status.as_u16(), app_token) {
+        *registered = None;
+        return Err(err);
     }
     Err(Error::UploadServer {
         status: status.as_u16(),
         message: "registration response had neither `endpoint` nor `build_id`".into(),
+    })
+}
+
+/// The appserver reports errors in-band: HTTP 2xx with `{"ok":false,"error":{"type","message"}}`
+/// (at the top level, or inside the `result` envelope). Returns the typed error for such a body, or
+/// `None` when the body does not say it was rejected. `ApplicationNotFoundError` is a rejected app
+/// token; anything else carries the redacted type and message. Shared by the single-PUT and the
+/// chunked registration so both answer the same body the same way.
+pub(crate) fn in_band_rejection(
+    value: &Value,
+    result: &Value,
+    status: u16,
+    app_token: &str,
+) -> Option<Error> {
+    // The body saying `ok:true` is an acceptance whatever else it carries.
+    let ok_at = |v: &Value| v.get("ok").and_then(Value::as_bool);
+    if ok_at(value) == Some(true) || ok_at(result) == Some(true) {
+        return None;
+    }
+    // `"error": null` (or false / "" / {}) is "no error" and must not mask a real error in the
+    // other position.
+    let real = |e: &&Value| {
+        !(e.is_null()
+            || e.as_bool() == Some(false)
+            || e.as_str() == Some("")
+            || e.as_object().is_some_and(|o| o.is_empty())
+            || e.as_array().is_some_and(|a| a.is_empty()))
+    };
+    let err = value
+        .get("error")
+        .filter(real)
+        .or_else(|| result.get("error").filter(real));
+    let Some(err) = err else {
+        if ok_at(value) == Some(false) || ok_at(result) == Some(false) {
+            return Some(Error::UploadServer {
+                status,
+                message: "server returned ok=false without an error".into(),
+            });
+        }
+        return None;
+    };
+    // `error` is normally `{type, message}`; a bare string is taken as the message.
+    let payload = match err.as_str() {
+        Some(m) => ErrorPayload {
+            error_type: None,
+            message: Some(m.to_string()),
+        },
+        None => serde_json::from_value::<ErrorPayload>(err.clone()).unwrap_or(ErrorPayload {
+            error_type: None,
+            message: None,
+        }),
+    };
+    let kind = payload.error_type.as_deref().unwrap_or("unknown");
+    if kind == "ApplicationNotFoundError" {
+        return Some(Error::AppTokenRejected);
+    }
+    let msg = payload.message.unwrap_or_else(|| "(no message)".into());
+    Some(Error::UploadServer {
+        status,
+        message: format!(
+            "server returned error: type={} message={}",
+            redact::body_preview(kind, 64, &[app_token]),
+            redact::body_preview(&msg, 512, &[app_token])
+        ),
     })
 }
 
@@ -614,6 +673,102 @@ mod tests {
         let p = dir.join(name);
         std::fs::write(&p, content).unwrap();
         p
+    }
+
+    /// `registered` after a registration POST, per answer: a 2xx with an unusable body may have
+    /// created the build; an in-band rejection took nothing; a non-2xx never did.
+    #[tokio::test]
+    async fn register_single_reports_registration_per_answer() {
+        let cases: [(ResponseTemplate, Option<&str>); 8] = [
+            (
+                ResponseTemplate::new(200).set_body_string("<html/>"),
+                Some(""),
+            ),
+            (
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"result": {}})),
+                Some(""),
+            ),
+            (
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"ok": true, "result": {"error": {"type": "X"}}}),
+                ),
+                Some(""),
+            ),
+            (
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": false})),
+                None,
+            ),
+            (
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"error": {"type": "ApplicationNotFoundError"}}),
+                ),
+                None,
+            ),
+            (
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"error": null, "result": {"error": {"type": "Q"}}}),
+                ),
+                None,
+            ),
+            (
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"result": {"build_id": "b7"}})),
+                Some("b7"),
+            ),
+            (
+                ResponseTemplate::new(502).set_body_string("bad gateway"),
+                None,
+            ),
+        ];
+        for (resp, want) in cases {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v2/apps/TKN/builds"))
+                .respond_with(resp)
+                .mount(&server)
+                .await;
+            let client = http::build_client().unwrap();
+            let mut registered = None;
+            let r = register_single(
+                &client,
+                RetryPolicy::none(),
+                &server.uri(),
+                "TKN",
+                &Map::new(),
+                &mut registered,
+            )
+            .await;
+            if want == Some("b7") {
+                // The id is recorded by `run_inner`; here only the 2xx marker is set.
+                assert_eq!(r.unwrap().build_id, "b7");
+                assert_eq!(registered.as_deref(), Some(""));
+                continue;
+            }
+            assert_eq!(registered.as_deref(), want);
+        }
+    }
+
+    #[test]
+    fn in_band_rejection_reads_a_string_error_as_the_message() {
+        let v = serde_json::json!({"ok": false, "error": "Quota exceeded api_key=zzzzzzzzzz"});
+        let e = in_band_rejection(&v, &v, 200, "TKN").unwrap();
+        let m = e.to_string();
+        assert!(
+            m.contains("Quota exceeded") && !m.contains("zzzzzzzzzz"),
+            "{m}"
+        );
+        let ok = serde_json::json!({"ok": true, "error": {"type": "X"}});
+        assert!(in_band_rejection(&ok, &ok, 200, "TKN").is_none());
+        for empty in [
+            serde_json::json!(false),
+            serde_json::json!(""),
+            serde_json::json!({}),
+        ] {
+            let v = serde_json::json!({"error": empty});
+            assert!(in_band_rejection(&v, &v, 200, "TKN").is_none(), "{v}");
+        }
+        let nested = serde_json::json!({"result": {"ok": false}});
+        assert!(in_band_rejection(&nested, &nested["result"], 200, "TKN").is_some());
     }
 
     fn base_params<'a>(endpoint: &'a str, payload: &'a Path, artifact: &'a Path) -> Params<'a> {
