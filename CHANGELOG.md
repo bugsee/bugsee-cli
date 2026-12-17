@@ -132,8 +132,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `sidecar_failures` instead. Also: `upload build` no longer drops `--deps`/`--timings` when the server's
   build-info bundle is switched off: it also requests the per-sidecar uploads and PUTs gzipped sidecars to
   them (also as a fallback if the bundle PUT fails), and warns when a supplied sidecar cannot be uploaded.
-- **`build baseline` / `build size-check` / `xcode post-action` baseline request and `upload build --chunked` chunk-options request send the `X-Bugsee-Uploader: cli` header (#146).**
-  The baseline GET was one of two requests without the telemetry header; the other, the `upload build
+- **`build baseline` / `build size-check` / `xcode post-action` baseline request and `upload build --chunked` chunk-options request send the `X-Bugsee-Uploader: cli` header (#146, #151).**
+  The baseline GET was one of two API requests without the telemetry header; the other, the `upload build
   --chunked` `GET .../builds/chunk-options`, now sends it too (#151). Storage PUTs to presigned URLs
   deliberately carry no Bugsee header.
 - **A size-check percent threshold below 1e-12 is rejected instead of firing on any growth (#146).** The
