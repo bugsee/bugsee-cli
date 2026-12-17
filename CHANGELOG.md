@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-17
+
 ### Changed
 - **One directory scanner for every `debug-files upload` type (#71).** `proguard`, `sourcemaps`, `pdb`,
   `dsym`, `il2cpp-linemap`, `elf` and `portable-pdb` now share `symbols::scan`: sorted walk, directory
