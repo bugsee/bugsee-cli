@@ -519,12 +519,25 @@ fn write_last_check(now: u64) {
     }
 }
 
+/// GET with the transport error rendered through `describe_transport_error` (cause chain and the
+/// trust hint). Deliberately a bare `anyhow` error, not `Error::UploadTransport`: `update` has always
+/// exited 1 for a failed request (and for an `error_for_status` failure), and that must not change.
+async fn send_get(client: &reqwest::Client, url: &str) -> anyhow::Result<reqwest::Response> {
+    let resp = client.get(url).send().await.map_err(|e| {
+        anyhow::anyhow!(
+            "update download: {}",
+            crate::upload::http::describe_transport_error(e)
+        )
+    })?;
+    Ok(resp.error_for_status()?)
+}
+
 async fn fetch_text(url: &str) -> anyhow::Result<String> {
     let client = crate::upload::tls::with_extra_roots(reqwest::Client::builder())
         .connect_timeout(std::time::Duration::from_secs(30))
         .build()?;
     crate::upload::http::mark_request_sent();
-    let resp = client.get(url).send().await?.error_for_status()?;
+    let resp = send_get(&client, url).await?;
     if resp
         .content_length()
         .is_some_and(|n| n > MAX_UPDATE_TEXT_BYTES)
@@ -545,7 +558,7 @@ async fn install(base: &str, version: &str, triple: &str, dest: &Path) -> anyhow
         .build()?;
 
     crate::upload::http::mark_request_sent();
-    let resp = client.get(&art_url).send().await?.error_for_status()?;
+    let resp = send_get(&client, &art_url).await?;
     if resp
         .content_length()
         .is_some_and(|n| n > MAX_UPDATE_ARTIFACT_BYTES)
