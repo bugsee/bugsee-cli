@@ -135,7 +135,9 @@ Exit codes:
 
   0        Uploaded, or there was nothing to upload (no dSYM folder, or no
            .dSYM bundles in it). Both are reported as warnings.
-  10 / 11  A bundle could not be read or packed (unreadable DWARF, disk full).
+  10 / 11  A bundle could not be read or packed (unreadable DWARF, disk full), or
+           the dSYM folder itself is unreadable (10) or lists but cannot be
+           searched (11; the sandbox case below).
   20 / 21  Missing or rejected app token; also a refused failure/detach
            combination arriving through the environment.
   30 / 31  Server error / network failure.

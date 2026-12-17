@@ -234,17 +234,23 @@ fn run_on_unsearchable_folder(with_dsym: bool) -> Option<std::process::Output> {
     if with_dsym {
         fake_dsym(&dsyms, "App");
     }
+    // Restores the mode on drop (even on panic) so the temp dir can be deleted.
+    struct Restore(std::path::PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let _restore = Restore(dsyms.clone());
     std::fs::set_permissions(&dsyms, std::fs::Permissions::from_mode(0o644)).unwrap();
     let bites = std::fs::metadata(dsyms.join(".")).is_err();
-    let out = bites.then(|| {
+    bites.then(|| {
         cli()
             .args(["xcode", "upload-dsyms", "--no-background"])
             .env("DWARF_DSYM_FOLDER_PATH", &dsyms)
             .output()
             .unwrap()
-    });
-    std::fs::set_permissions(&dsyms, std::fs::Permissions::from_mode(0o755)).unwrap();
-    out
+    })
 }
 
 /// A folder that lists but cannot be searched is the sandbox symptom: exit 11 WITH the hint,
