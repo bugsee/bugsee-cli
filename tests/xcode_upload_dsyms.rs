@@ -223,6 +223,59 @@ fn blank_no_fail_env_var_is_unset_not_enabled() {
         .code(20);
 }
 
+/// Run `upload-dsyms` on a folder that lists but cannot be searched (mode 0644). Returns `None`
+/// (skip) when permissions do not bite, e.g. as root.
+#[cfg(unix)]
+fn run_on_unsearchable_folder(with_dsym: bool) -> Option<std::process::Output> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dsyms = tmp.path().join("dsyms");
+    std::fs::create_dir_all(&dsyms).unwrap();
+    if with_dsym {
+        fake_dsym(&dsyms, "App");
+    }
+    // Restores the mode on drop (even on panic) so the temp dir can be deleted.
+    struct Restore(std::path::PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let _restore = Restore(dsyms.clone());
+    std::fs::set_permissions(&dsyms, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let bites = std::fs::metadata(dsyms.join(".")).is_err();
+    bites.then(|| {
+        cli()
+            .args(["xcode", "upload-dsyms", "--no-background"])
+            .env("DWARF_DSYM_FOLDER_PATH", &dsyms)
+            .output()
+            .unwrap()
+    })
+}
+
+/// A folder that lists but cannot be searched is the sandbox symptom: exit 11 WITH the hint,
+/// whether or not a `.dSYM` is inside (it used to be a bare exit 10 from the scanner).
+#[cfg(unix)]
+#[test]
+fn unsearchable_dsym_folder_exits_11_with_the_sandbox_hint() {
+    for with_dsym in [true, false] {
+        let Some(out) = run_on_unsearchable_folder(with_dsym) else {
+            eprintln!("skipped: permissions do not bite (root?)");
+            return;
+        };
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(11),
+            "with_dsym={with_dsym}: {stderr}"
+        );
+        assert!(
+            stderr.contains("ENABLE_USER_SCRIPT_SANDBOXING"),
+            "with_dsym={with_dsym}: {stderr}"
+        );
+    }
+}
+
 #[test]
 fn archive_path_is_the_fallback_when_dwarf_folder_is_unset() {
     // <ARCHIVE_PATH>/dSYMs, the post-action's source, still works here.
