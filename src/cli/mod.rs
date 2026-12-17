@@ -27,7 +27,7 @@ pub mod xcode_ipa;
     after_long_help = "\
 TLS trust (network commands): the OS certificate store plus the bundled roots.\n\
 SSL_CERT_FILE / SSL_CERT_DIR name PEM roots that are used INSTEAD of the OS store\n\
-when they yield a certificate. A certificate failure ends with a hint naming them."
+when they yield a certificate. An unknown-CA failure ends with a hint naming them."
 )]
 pub struct Cli {
     /// Bugsee API endpoint (defaults to https://api.bugsee.com).
