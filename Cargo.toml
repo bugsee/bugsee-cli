@@ -100,8 +100,14 @@ install-path = "CARGO_HOME"
 # into that table, so putting it mid-section silently swallows the keys below it
 # (`dist plan` then fails with "data did not match any variant of untagged enum
 # StringLikeOr"). Same hazard as the cfg(unix) dependency table — see CLAUDE.md.
+#
+# `aarch64-apple-darwin` is pinned to `macos-15` because dist's default label
+# `macos-14` was retired by GitHub: the job is cancelled before any step runs
+# ("The configuration 'macos-14-arm64-us-default' is not supported"), which skips
+# `host` and so blocks the whole release (v0.10.0). Native Apple-silicon runner.
 [workspace.metadata.dist.github-custom-runners]
 aarch64-pc-windows-msvc = "windows-11-arm"
+aarch64-apple-darwin = "macos-15"
 
 [dependencies]
 # CLI
