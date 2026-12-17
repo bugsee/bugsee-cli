@@ -138,7 +138,9 @@ pub enum UploadCommand {
         /// `"error":str`, and the exit code stays non-zero. An error before registration prints nothing.
         /// With `--chunked` the build-creating submit is the last request, so the object is printed
         /// when it answered 2xx with an unusable body (the build may exist: `build_registered` true,
-        /// `build_id` null when none came back). A failure in any earlier chunked step (options, check,
+        /// `build_id` null when none came back) -- the same rule as the default single-PUT registration. An
+        /// error the server reports in-band (HTTP 200 with `ok:false` / an `error`) created nothing on
+        /// either path: nothing is printed, `ApplicationNotFoundError` exits 21, anything else 30. A failure in any earlier chunked step (options, check,
         /// chunk PUTs) registered nothing and prints nothing; a refused (non-2xx) or transport-failed
         /// submit prints nothing either, which does not prove the build was never created.
         #[arg(long)]

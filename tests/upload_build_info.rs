@@ -648,6 +648,119 @@ async fn chunked_json_prints_the_object_when_the_submit_2xx_body_is_unusable() {
     }
 }
 
+/// An error reported in-band (HTTP 200, `ok:false`) registered nothing, on BOTH transports: stdout
+/// stays empty (no `build_registered:true` that would tell the caller not to retry), an
+/// `ApplicationNotFoundError` is a rejected token (exit 21), any other type exits 30 with its
+/// type and message on stderr, redacted.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_in_band_rejection_registers_nothing_on_either_transport() {
+    let cases: [(serde_json::Value, i32, &str); 4] = [
+        (
+            serde_json::json!({"ok": false, "error": {"type": "ApplicationNotFoundError"}}),
+            21,
+            "rejected",
+        ),
+        (
+            serde_json::json!({"ok": false, "error": {"type": "QuotaError", "message": "over quota api_key=zzzzzzzzzz TKN"}}),
+            30,
+            "QuotaError",
+        ),
+        (
+            serde_json::json!({"ok": false, "result": {"error": {"type": "QuotaError"}}}),
+            30,
+            "QuotaError",
+        ),
+        (serde_json::json!({"ok": false}), 30, "ok=false"),
+    ];
+    for chunked in [true, false] {
+        for (body, code, needle) in &cases {
+            let server = MockServer::start().await;
+            let route = if chunked {
+                mount_chunked_prelude(&server, 200).await;
+                "/v2/apps/TKN/builds/chunked"
+            } else {
+                "/v2/apps/TKN/builds"
+            };
+            Mock::given(method("POST"))
+                .and(wm_path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+            let tmp = tempfile::tempdir().unwrap();
+            let payload = write(tmp.path(), "p.json", r#"{"uuid":"abc"}"#);
+            let artifact = write(tmp.path(), "app.apk", "bytes");
+            let uri = server.uri();
+            let out = tokio::task::spawn_blocking(move || {
+                let mut args = vec![
+                    "--app-token",
+                    "TKN",
+                    "--endpoint",
+                    &uri,
+                    "upload",
+                    "build",
+                    "--payload-json",
+                    &payload,
+                    "--artifact",
+                    &artifact,
+                    "--json",
+                ];
+                if chunked {
+                    args.push("--chunked");
+                }
+                cli().env("RUST_LOG", "trace").args(args).output().unwrap()
+            })
+            .await
+            .unwrap();
+            let label = format!("chunked={chunked} {body}");
+            assert_eq!(out.status.code(), Some(*code), "{label}: {out:?}");
+            assert!(out.stdout.is_empty(), "{label}: {:?}", out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains(needle), "{label}: {stderr}");
+            assert!(!stderr.contains("zzzzzzzzzz"), "{label}: leaked: {stderr}");
+        }
+    }
+}
+
+/// The single-PUT registration follows the same rule as the chunked submit for a 2xx whose body is
+/// unusable: the build may exist, so stdout says `build_registered:true` (do not retry).
+#[tokio::test(flavor = "multi_thread")]
+async fn single_put_json_reports_registered_when_the_2xx_body_is_unusable() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(wm_path("/v2/apps/TKN/builds"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>proxy</html>"))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = write(tmp.path(), "p.json", r#"{"uuid":"abc"}"#);
+    let artifact = write(tmp.path(), "app.apk", "bytes");
+    let uri = server.uri();
+    let out = tokio::task::spawn_blocking(move || {
+        cli()
+            .args([
+                "--app-token",
+                "TKN",
+                "--endpoint",
+                &uri,
+                "upload",
+                "build",
+                "--payload-json",
+                &payload,
+                "--artifact",
+                &artifact,
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.status.code(), Some(30), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["build_registered"], true, "{v}");
+    assert!(v["build_id"].is_null(), "{v}");
+}
+
 /// A usable submit answer is unchanged: the success object, id present, no `error`.
 #[tokio::test(flavor = "multi_thread")]
 async fn chunked_json_success_object_is_unchanged() {
