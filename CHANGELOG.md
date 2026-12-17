@@ -6,6 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- **One directory scanner for every `debug-files upload` type (#71).** `proguard`, `sourcemaps`, `pdb`,
+  `dsym`, `il2cpp-linemap`, `elf` and `portable-pdb` now share `symbols::scan`: sorted walk, directory
+  symlinks never descended, one empty-input policy. Exit codes are unchanged except:
+  an unreadable root directory now fails with exit 10 (11 for `elf`, as before) instead of reading as
+  "empty" -- so `sourcemaps --allow-empty` on an unreadable directory exits 10, not 0.
+  File symlinks stay as they were: skipped by `proguard`, `sourcemaps`, `pdb` and `portable-pdb`, read by
+  `elf` and `il2cpp-linemap`. A root that cannot even be stat'ed (a parent denying search) now fails with
+  exit 10 for `proguard`, `pdb`, `dsym` and `il2cpp-linemap` instead of being skipped with a warning. An unreadable entry below the root is now logged
+  as a warning (`elf` and `portable-pdb` still fail). `rust` discovery keeps its own walker.
+
 ### Security
 - **Response bodies and request URLs no longer leak the app token, API keys or presigned query strings (#137).**
   The `xcode post-action` size-check skip notice used to carry a 200-character preview of the baseline

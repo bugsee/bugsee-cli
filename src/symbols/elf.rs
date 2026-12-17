@@ -178,10 +178,9 @@ pub fn collect_libs(
 /// is stable.
 pub fn scan_dir(dir: &Path, extra: &ExtraSuffixes) -> std::io::Result<Vec<ElfLib>> {
     let mut libs = Vec::new();
-    for entry in walkdir::WalkDir::new(dir)
-        .follow_links(false)
-        .sort_by_file_name()
-    {
+    // Fail on ANY error: see above. `walk` keeps symlinks as symlinks, so a link to a library is
+    // read here and a dangling one named like a library fails the scan with its path.
+    for entry in super::scan::walk(dir, super::scan::OnError::Fail)? {
         let entry = entry?;
         // Directory symlinks are never descended (a walk must stay under the
         // root); a symlink to a FILE is a candidate and `read` follows it.

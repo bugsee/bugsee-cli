@@ -2,10 +2,10 @@ use clap::{Subcommand, ValueEnum};
 use futures_util::{StreamExt, TryStreamExt};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
-use walkdir::WalkDir;
 
 use crate::compress::{self, Strategy, ZipEntry};
 use crate::error::{config_invalid, input_invalid, input_not_found};
+use crate::symbols::scan::{self, Links, OnError};
 use crate::symbols::suffix::ExtraSuffixes;
 use crate::symbols::{dsym, elf, il2cpp_linemap, pdb, proguard, rust, sourcemap};
 use crate::upload::http::{self, RetryPolicy};
@@ -17,13 +17,21 @@ const DEFAULT_ENDPOINT: &str = "https://api.bugsee.com";
 pub enum DebugFilesCommand {
     /// Discover, package, and upload debug information files from one or more paths.
     Upload {
-        /// One or more directories or files to scan. For `--type elf`, a directory
-        /// is walked recursively for native libraries (e.g. AGP's
-        /// `merged_native_libs`; directory symlinks are not descended, an I/O error
-        /// fails the run, and no match exits 10), and a file is a
-        /// `native-debug-symbols.zip`. The libraries are memory-mapped while scanned, so
-        /// they must be finished build outputs: do not run this while a linker is still
-        /// writing into the directory.
+        /// One or more directories or files to scan.
+        ///
+        /// A directory is walked recursively, in file-name order, the same way for every type
+        /// except `rust`: directory symlinks are not descended, a symlink to a file is skipped
+        /// (except for `--type elf` and `--type il2cpp-linemap`, which read it), a directory
+        /// that cannot be listed fails the run (exit 10; exit 11 for `--type elf`), and a
+        /// directory with nothing for the type in it exits 10 (`--allow-empty` relaxes that for
+        /// `--type sourcemaps` only). An unreadable entry BELOW the root is skipped with a
+        /// warning, except for `--type elf` and `--type portable-pdb`, where it fails the run
+        /// rather than upload a partial set.
+        ///
+        /// For `--type elf`, a directory is walked for native libraries (e.g. AGP's
+        /// `merged_native_libs`) and a file is a `native-debug-symbols.zip`. The libraries are
+        /// memory-mapped while scanned, so they must be finished build outputs: do not run this
+        /// while a linker is still writing into the directory.
         #[arg(required = true)]
         paths: Vec<PathBuf>,
 
@@ -128,7 +136,7 @@ pub enum DebugFilesCommand {
         /// Treat "nothing to upload" as success instead of exit 10. `--type sourcemaps` only:
         /// a monorepo package built without maps, or a framework whose server output has none,
         /// is a legitimate no-op rather than a reason to fail the caller's build. A path that
-        /// does not exist is still an error.
+        /// does not exist, or a directory that cannot be listed, is still an error.
         #[arg(long)]
         allow_empty: bool,
 
@@ -573,16 +581,9 @@ async fn run_proguard_upload(
     extra: &ExtraSuffixes,
     dry_run: bool,
 ) -> anyhow::Result<()> {
-    let candidates = discover_mappings(paths, extra);
+    let candidates = discover_mappings(paths, extra)?;
     if candidates.is_empty() {
-        return Err(input_not_found(format!(
-            "no mapping files found under: {}",
-            paths
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )));
+        return scan::empty_input("mapping files", paths, "", false);
     }
 
     let client = if dry_run {
@@ -697,9 +698,10 @@ async fn run_proguard_upload(
     Ok(())
 }
 
-fn discover_mappings(paths: &[PathBuf], extra: &ExtraSuffixes) -> Vec<PathBuf> {
+fn discover_mappings(paths: &[PathBuf], extra: &ExtraSuffixes) -> anyhow::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for p in paths {
+        scan::check_root_statable(p)?;
         if p.is_file() {
             // Explicit file — trust the user.
             out.push(p.clone());
@@ -709,18 +711,21 @@ fn discover_mappings(paths: &[PathBuf], extra: &ExtraSuffixes) -> Vec<PathBuf> {
             tracing::warn!(path = %p.display(), "path does not exist or is not a file/dir; skipping");
             continue;
         }
-        for entry in WalkDir::new(p).into_iter().filter_map(|e| e.ok()) {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy();
-            if proguard::looks_like_mapping_filename(name.as_ref()) || extra.matches(name.as_ref())
-            {
-                out.push(entry.into_path());
-            }
-        }
+        let entries =
+            scan::files(p, OnError::Warn, Links::Skip).map_err(|e| scan::unreadable_root(p, &e))?;
+        // `Warn` never yields an `Err`, so `flatten` drops nothing.
+        out.extend(
+            entries
+                .flatten()
+                .filter(|entry| {
+                    let name = entry.file_name().to_string_lossy();
+                    proguard::looks_like_mapping_filename(name.as_ref())
+                        || extra.matches(name.as_ref())
+                })
+                .map(|entry| entry.into_path()),
+        );
     }
-    out
+    Ok(out)
 }
 
 /// A source-map upload candidate, and whether the caller named it.
@@ -735,7 +740,10 @@ struct SourcemapCandidate {
 /// arguments are trusted as-is (regardless of extension) so a caller can point
 /// at a single non-`.map`-named map; directories are walked for `*.map` and any
 /// `extra` suffix.
-fn discover_sourcemaps(paths: &[PathBuf], extra: &ExtraSuffixes) -> Vec<SourcemapCandidate> {
+fn discover_sourcemaps(
+    paths: &[PathBuf],
+    extra: &ExtraSuffixes,
+) -> anyhow::Result<Vec<SourcemapCandidate>> {
     let mut out = Vec::new();
     for p in paths {
         if p.is_file() {
@@ -749,27 +757,24 @@ fn discover_sourcemaps(paths: &[PathBuf], extra: &ExtraSuffixes) -> Vec<Sourcema
             tracing::warn!(path = %p.display(), "path does not exist or is not a file/dir; skipping");
             continue;
         }
-        // Sorted, so a batch is processed in the same order on every run and
-        // platform: a log from one CI run then describes the next one too.
-        for entry in WalkDir::new(p)
-            .sort_by_file_name()
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            if entry.path().extension().and_then(|e| e.to_str()) == Some("map")
-                || extra.matches_path(entry.path())
-            {
-                out.push(SourcemapCandidate {
+        // Sorted by the scanner, so a batch is processed in the same order on every
+        // run and platform: a log from one CI run then describes the next one too.
+        let entries =
+            scan::files(p, OnError::Warn, Links::Skip).map_err(|e| scan::unreadable_root(p, &e))?;
+        out.extend(
+            entries
+                .flatten()
+                .filter(|entry| {
+                    entry.path().extension().and_then(|e| e.to_str()) == Some("map")
+                        || extra.matches_path(entry.path())
+                })
+                .map(|entry| SourcemapCandidate {
                     path: entry.into_path(),
                     explicit: false,
-                });
-            }
-        }
+                }),
+        );
     }
-    out
+    Ok(out)
 }
 
 /// Find `.pdb` files under `paths`.
@@ -779,10 +784,11 @@ fn discover_sourcemaps(paths: &[PathBuf], extra: &ExtraSuffixes) -> Vec<Sourcema
 /// candidate confirmed by its MSF container magic rather than by extension —
 /// a Rust `*-pc-windows-msvc` build drops the PDB next to the `.exe` in
 /// `target/<profile>/`, alongside plenty of unrelated files.
-fn discover_pdbs(paths: &[PathBuf], extra: &ExtraSuffixes) -> Vec<PathBuf> {
+fn discover_pdbs(paths: &[PathBuf], extra: &ExtraSuffixes) -> anyhow::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for p in paths {
+        scan::check_root_statable(p)?;
         if p.is_file() {
             if seen.insert(p.clone()) {
                 out.push(p.clone());
@@ -793,11 +799,10 @@ fn discover_pdbs(paths: &[PathBuf], extra: &ExtraSuffixes) -> Vec<PathBuf> {
             tracing::warn!(path = %p.display(), "not a file or directory; skipping");
             continue;
         }
-        for entry in WalkDir::new(p).into_iter().filter_map(|e| e.ok()) {
+        let entries =
+            scan::files(p, OnError::Warn, Links::Skip).map_err(|e| scan::unreadable_root(p, &e))?;
+        for entry in entries.flatten() {
             let ep = entry.path();
-            if !entry.file_type().is_file() {
-                continue;
-            }
             // Extension first (cheap), then confirm the container magic. The
             // comparison is case-insensitive: Windows filesystems are, and
             // older MSVC/CMake tooling emits `APP.PDB`.
@@ -814,7 +819,7 @@ fn discover_pdbs(paths: &[PathBuf], extra: &ExtraSuffixes) -> Vec<PathBuf> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Pack and upload one or more Windows `.pdb` files, keyed by their debug id.
@@ -839,9 +844,9 @@ async fn run_pdb_upload(
     extra: &ExtraSuffixes,
     dry_run: bool,
 ) -> anyhow::Result<()> {
-    let candidates = discover_pdbs(paths, extra);
+    let candidates = discover_pdbs(paths, extra)?;
     if candidates.is_empty() {
-        return Err(input_not_found("no .pdb files found in the given paths"));
+        return scan::empty_input(".pdb files", paths, "", false);
     }
     tracing::info!(count = candidates.len(), "discovered PDB files");
 
@@ -1134,7 +1139,10 @@ async fn run_rust_elf_upload(
 /// subdirectory). The recursive scan lets a caller point at an Xcode archive's
 /// `dSYMs/` folder (or a whole DerivedData tree) instead of enumerating bundles
 /// itself. De-duplicated.
-pub(crate) fn discover_dsyms(paths: &[PathBuf], extra: &ExtraSuffixes) -> Vec<PathBuf> {
+pub(crate) fn discover_dsyms(
+    paths: &[PathBuf],
+    extra: &ExtraSuffixes,
+) -> anyhow::Result<Vec<PathBuf>> {
     let has_dsym_name = |p: &std::path::Path| {
         p.extension().and_then(|e| e.to_str()) == Some("dSYM") || extra.matches_path(p)
     };
@@ -1147,6 +1155,7 @@ pub(crate) fn discover_dsyms(paths: &[PathBuf], extra: &ExtraSuffixes) -> Vec<Pa
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for p in paths {
+        scan::check_root_statable(p)?;
         // Explicit `.dSYM` bundle — trust it as-is (even if the DWARF subdir
         // is missing, so the caller gets a clear identify error later rather
         // than a silent skip).
@@ -1160,14 +1169,15 @@ pub(crate) fn discover_dsyms(paths: &[PathBuf], extra: &ExtraSuffixes) -> Vec<Pa
             tracing::warn!(path = %p.display(), "not a .dSYM bundle or a directory; skipping");
             continue;
         }
-        for entry in WalkDir::new(p).into_iter().filter_map(|e| e.ok()) {
+        let entries = scan::walk(p, OnError::Warn).map_err(|e| scan::unreadable_root(p, &e))?;
+        for entry in entries.flatten() {
             let ep = entry.path();
             if entry.file_type().is_dir() && is_dsym_bundle(ep) && seen.insert(ep.to_path_buf()) {
                 out.push(ep.to_path_buf());
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Upload native libraries from one or more inputs: AGP's
@@ -1310,10 +1320,11 @@ async fn run_elf_upload(
             } else {
                 ""
             };
-            return Err(input_not_found(format!(
-                "no .so / .so.dbg / .so.sym files (or --extension suffix) under {}{hint}",
-                input.display()
-            )));
+            return Err(scan::nothing_found(
+                ".so / .so.dbg / .so.sym files (or --extension suffix)",
+                std::slice::from_ref(input),
+                hint,
+            ));
         }
         if found.is_empty() {
             // Nothing even matched by name — the one case `--extension` fixes.
@@ -1543,7 +1554,7 @@ async fn run_il2cpp_linemap_upload(
     dry_run: bool,
 ) -> anyhow::Result<()> {
     let uuids = il2cpp_linemap::parse_uuids(uuid_args)?;
-    let bundles = il2cpp_linemap::discover(paths, extra);
+    let bundles = il2cpp_linemap::discover(paths, extra)?;
     il2cpp_linemap::require_bundles(paths, &bundles)?;
 
     if bundles.len() > 1 {
@@ -1840,20 +1851,9 @@ async fn run_sourcemap_upload(
         }
     }
 
-    let candidates = discover_sourcemaps(paths, extra);
+    let candidates = discover_sourcemaps(paths, extra)?;
     if candidates.is_empty() {
-        if allow_empty {
-            tracing::info!("no .map source-map files found — nothing to upload (--allow-empty)");
-            return Ok(());
-        }
-        return Err(input_not_found(format!(
-            "no .map source-map files found under: {}",
-            paths
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )));
+        return scan::empty_input(".map source-map files", paths, "", allow_empty);
     }
 
     let client = if dry_run {
@@ -2188,16 +2188,9 @@ pub(crate) async fn run_dsym_upload(
     extra: &ExtraSuffixes,
     dry_run: bool,
 ) -> anyhow::Result<DsymUploadSummary> {
-    let candidates = discover_dsyms(paths, extra);
+    let candidates = discover_dsyms(paths, extra)?;
     if candidates.is_empty() {
-        return Err(input_not_found(format!(
-            "no .dSYM bundles found under: {}",
-            paths
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )));
+        return Err(scan::nothing_found(".dSYM bundles", paths, ""));
     }
     tracing::info!(count = candidates.len(), "discovered dSYM bundles");
 
@@ -2355,7 +2348,8 @@ mod sourcemap_upload_tests {
         std::fs::create_dir(tmp.path().join("sub")).unwrap();
         write(&tmp.path().join("sub"), "c.map", b"{}");
 
-        let mut found = discover_sourcemaps(&[tmp.path().to_path_buf()], &ExtraSuffixes::default());
+        let mut found =
+            discover_sourcemaps(&[tmp.path().to_path_buf()], &ExtraSuffixes::default()).unwrap();
         found.sort_by(|a, b| a.path.cmp(&b.path));
         assert!(found.iter().all(|c| !c.explicit), "walked, not named");
         let names: Vec<_> = found
@@ -2371,7 +2365,8 @@ mod sourcemap_upload_tests {
         // An explicit non-.map file is trusted as-is.
         let explicit = write(tmp.path(), "weird-name", b"{}");
         let found2 =
-            discover_sourcemaps(std::slice::from_ref(&explicit), &ExtraSuffixes::default());
+            discover_sourcemaps(std::slice::from_ref(&explicit), &ExtraSuffixes::default())
+                .unwrap();
         assert_eq!(
             found2,
             vec![SourcemapCandidate {
@@ -3900,7 +3895,8 @@ mod sourcemap_upload_tests {
         }
         write(&tmp.path().join("m"), "b.js.map", b"{}");
 
-        let found = discover_sourcemaps(&[tmp.path().to_path_buf()], &ExtraSuffixes::default());
+        let found =
+            discover_sourcemaps(&[tmp.path().to_path_buf()], &ExtraSuffixes::default()).unwrap();
         let rel: Vec<_> = found
             .iter()
             .map(|c| {
@@ -3972,7 +3968,7 @@ mod dsym_discovery_tests {
         std::fs::create_dir_all(tmp.path().join("NotADsym")).unwrap();
         std::fs::write(tmp.path().join("readme.txt"), b"x").unwrap();
 
-        let found = discover_dsyms(&[tmp.path().to_path_buf()], &ExtraSuffixes::default());
+        let found = discover_dsyms(&[tmp.path().to_path_buf()], &ExtraSuffixes::default()).unwrap();
         assert_eq!(names(&found), vec!["App.dSYM", "Framework.dSYM"]);
     }
 
@@ -3981,7 +3977,7 @@ mod dsym_discovery_tests {
         let tmp = tempfile::tempdir().unwrap();
         let bundle = make_dsym(tmp.path(), "Direct");
         assert_eq!(
-            discover_dsyms(std::slice::from_ref(&bundle), &ExtraSuffixes::default()),
+            discover_dsyms(std::slice::from_ref(&bundle), &ExtraSuffixes::default()).unwrap(),
             vec![bundle]
         );
     }
@@ -3994,7 +3990,7 @@ mod dsym_discovery_tests {
         let bundle = tmp.path().join("Empty.dSYM");
         std::fs::create_dir_all(&bundle).unwrap();
         assert_eq!(
-            discover_dsyms(std::slice::from_ref(&bundle), &ExtraSuffixes::default()),
+            discover_dsyms(std::slice::from_ref(&bundle), &ExtraSuffixes::default()).unwrap(),
             vec![bundle]
         );
     }
@@ -4006,7 +4002,7 @@ mod dsym_discovery_tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("Bogus.dSYM")).unwrap();
         make_dsym(tmp.path(), "Real");
-        let found = discover_dsyms(&[tmp.path().to_path_buf()], &ExtraSuffixes::default());
+        let found = discover_dsyms(&[tmp.path().to_path_buf()], &ExtraSuffixes::default()).unwrap();
         assert_eq!(names(&found), vec!["Real.dSYM"]);
     }
 
@@ -4018,7 +4014,8 @@ mod dsym_discovery_tests {
         let found = discover_dsyms(
             &[tmp.path().to_path_buf(), bundle.clone()],
             &ExtraSuffixes::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(found.iter().filter(|p| **p == bundle).count(), 1);
     }
 
@@ -4028,7 +4025,9 @@ mod dsym_discovery_tests {
         let f = tmp.path().join("a.txt");
         std::fs::write(&f, b"x").unwrap();
         assert!(
-            discover_dsyms(&[f, tmp.path().join("nope")], &ExtraSuffixes::default()).is_empty()
+            discover_dsyms(&[f, tmp.path().join("nope")], &ExtraSuffixes::default())
+                .unwrap()
+                .is_empty()
         );
     }
 }
@@ -4352,7 +4351,7 @@ mod pdb_upload_tests {
         )
         .unwrap();
 
-        let found = discover_pdbs(&[tmp.path().to_path_buf()], &ExtraSuffixes::default());
+        let found = discover_pdbs(&[tmp.path().to_path_buf()], &ExtraSuffixes::default()).unwrap();
         assert_eq!(names(&found), vec!["OTHER.PDB", "app.pdb", "nested.pdb"]);
     }
 
@@ -4364,11 +4363,12 @@ mod pdb_upload_tests {
         // Matches the suffix, not an MSF container.
         std::fs::write(tmp.path().join("notes.dbgpdb"), b"just text").unwrap();
 
-        let without = discover_pdbs(&[tmp.path().to_path_buf()], &ExtraSuffixes::default());
+        let without =
+            discover_pdbs(&[tmp.path().to_path_buf()], &ExtraSuffixes::default()).unwrap();
         assert_eq!(names(&without), vec!["app.pdb"]);
 
         let extra = ExtraSuffixes::parse(&[".dbgpdb".to_string()]).unwrap();
-        let with = discover_pdbs(&[tmp.path().to_path_buf()], &extra);
+        let with = discover_pdbs(&[tmp.path().to_path_buf()], &extra).unwrap();
         assert_eq!(
             names(&with),
             vec!["APP.DBGPDB", "app.pdb"],
@@ -4385,14 +4385,15 @@ mod pdb_upload_tests {
         let odd = tmp.path().join("no-extension");
         std::fs::write(&odd, b"not a container").unwrap();
         assert_eq!(
-            discover_pdbs(std::slice::from_ref(&odd), &ExtraSuffixes::default()),
+            discover_pdbs(std::slice::from_ref(&odd), &ExtraSuffixes::default()).unwrap(),
             vec![odd]
         );
 
         let found = discover_pdbs(
             &[tmp.path().to_path_buf(), pdb.clone()],
             &ExtraSuffixes::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(found.iter().filter(|p| **p == pdb).count(), 1);
     }
 
@@ -4589,11 +4590,11 @@ mod extra_suffix_discovery_tests {
         let root = vec![tmp.path().to_path_buf()];
 
         assert_eq!(
-            sorted_names(discover_mappings(&root, &ExtraSuffixes::default())),
+            sorted_names(discover_mappings(&root, &ExtraSuffixes::default()).unwrap()),
             vec!["mapping.txt"]
         );
         assert_eq!(
-            sorted_names(discover_mappings(&root, &extra(&[".map.txt"]))),
+            sorted_names(discover_mappings(&root, &extra(&[".map.txt"])).unwrap()),
             vec!["mapping.txt", "r8-release.map.txt"]
         );
     }
@@ -4611,11 +4612,11 @@ mod extra_suffix_discovery_tests {
         };
 
         assert_eq!(
-            names(discover_sourcemaps(&root, &ExtraSuffixes::default())),
+            names(discover_sourcemaps(&root, &ExtraSuffixes::default()).unwrap()),
             vec!["app.js.map"]
         );
         assert_eq!(
-            names(discover_sourcemaps(&root, &extra(&["sourcemap"]))),
+            names(discover_sourcemaps(&root, &extra(&["sourcemap"])).unwrap()),
             vec!["app.js.map", "main.jsbundle.sourcemap"]
         );
     }
@@ -4638,17 +4639,17 @@ mod extra_suffix_discovery_tests {
         let root = vec![tmp.path().to_path_buf()];
 
         assert_eq!(
-            sorted_names(discover_dsyms(&root, &ExtraSuffixes::default())),
+            sorted_names(discover_dsyms(&root, &ExtraSuffixes::default()).unwrap()),
             vec!["App.dSYM"]
         );
         assert_eq!(
-            sorted_names(discover_dsyms(&root, &extra(&[".symbols"]))),
+            sorted_names(discover_dsyms(&root, &extra(&[".symbols"])).unwrap()),
             vec!["App.dSYM", "App.symbols"],
             "a suffix match without Contents/Resources/DWARF is not a bundle"
         );
         // An explicit bundle with the custom suffix is trusted as-is, like `.dSYM`.
         assert_eq!(
-            discover_dsyms(std::slice::from_ref(&custom), &extra(&[".symbols"])),
+            discover_dsyms(std::slice::from_ref(&custom), &extra(&[".symbols"])).unwrap(),
             vec![custom]
         );
     }
@@ -4682,5 +4683,105 @@ mod blocking_failed_tests {
         assert!(e.is_cancelled());
         let err = blocking_failed(e, "packing", Path::new("x.map"));
         assert!(err.to_string().contains("packing x.map failed to run"));
+    }
+}
+
+/// How each walker treats symlinks (issue #71). They were written one at a time and disagreed:
+/// these pin the answers so the shared scanner changes them knowingly.
+#[cfg(all(test, unix))]
+mod symlink_policy_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    /// `root/real/<name>` (a file), `root/linked/<name>` -> it (the name is what each type
+    /// matches, so the link carries it too), `outside/<name>` reachable only through the
+    /// directory symlink `root/link_dir`.
+    fn tree(name: &str) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::write(root.join("real").join(name), b"{}").unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join(name), b"{}").unwrap();
+        std::fs::create_dir_all(root.join("linked")).unwrap();
+        symlink(root.join("real").join(name), root.join("linked").join(name)).unwrap();
+        symlink(&outside, root.join("link_dir")).unwrap();
+        // A link to a DIFFERENT file is a candidate of its own.
+        std::fs::create_dir_all(root.join("solo")).unwrap();
+        symlink(outside.join(name), root.join("solo").join(name)).unwrap();
+        (tmp, root)
+    }
+
+    fn names(found: impl IntoIterator<Item = PathBuf>, root: &Path) -> Vec<String> {
+        let mut n: Vec<String> = found
+            .into_iter()
+            .map(|p| {
+                p.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        n.sort();
+        n
+    }
+
+    #[test]
+    fn proguard_symlink_policy() {
+        let (_tmp, root) = tree("mapping.txt");
+        let found =
+            discover_mappings(std::slice::from_ref(&root), &ExtraSuffixes::default()).unwrap();
+        // File symlinks are not read (a checkout must not be able to point the upload at, say, a
+        // secrets file), and a directory symlink is not descended.
+        assert_eq!(names(found, &root), vec!["real/mapping.txt"]);
+    }
+
+    #[test]
+    fn sourcemaps_symlink_policy() {
+        let (_tmp, root) = tree("app.js.map");
+        let found =
+            discover_sourcemaps(std::slice::from_ref(&root), &ExtraSuffixes::default()).unwrap();
+        assert_eq!(
+            names(found.into_iter().map(|c| c.path), &root),
+            vec!["real/app.js.map"]
+        );
+    }
+
+    #[test]
+    fn il2cpp_symlink_policy() {
+        // `il2cpp-linemap` has always read file symlinks wherever they point.
+        let (_tmp, root) = tree("LineNumberMappings.json");
+        let found = crate::symbols::il2cpp_linemap::discover(
+            std::slice::from_ref(&root),
+            &ExtraSuffixes::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            names(found.into_iter().map(|b| b.json_path), &root),
+            vec![
+                "linked/LineNumberMappings.json",
+                "real/LineNumberMappings.json",
+                "solo/LineNumberMappings.json"
+            ]
+        );
+    }
+
+    #[test]
+    fn dsym_symlink_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let bundle = |dir: &Path| {
+            let b = dir.join("App.dSYM");
+            std::fs::create_dir_all(b.join("Contents/Resources/DWARF")).unwrap();
+            b
+        };
+        let real = bundle(&root.join("real"));
+        let outside = tmp.path().join("outside");
+        bundle(&outside);
+        symlink(&real, root.join("link_App.dSYM")).unwrap();
+        symlink(&outside, root.join("link_dir")).unwrap();
+        let found = discover_dsyms(std::slice::from_ref(&root), &ExtraSuffixes::default()).unwrap();
+        assert_eq!(names(found, &root), vec!["real/App.dSYM"]);
     }
 }

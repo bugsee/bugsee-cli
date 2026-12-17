@@ -10,8 +10,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use struson::reader::{JsonReader, JsonStreamReader, ReaderError, ValueType};
-use walkdir::WalkDir;
 
+use super::scan::{self, Links, OnError};
 use super::suffix::ExtraSuffixes;
 use crate::error::{config_invalid, input_invalid, input_not_found, Error};
 
@@ -35,9 +35,10 @@ pub struct LinemapBundle {
 /// A file whose name ends in one of `extra` is taken as the mappings JSON too;
 /// its `MethodMap.tsv` / `il2cppFileRoot.txt` siblings are looked up the same
 /// way.
-pub fn discover(paths: &[PathBuf], extra: &ExtraSuffixes) -> Vec<LinemapBundle> {
+pub fn discover(paths: &[PathBuf], extra: &ExtraSuffixes) -> anyhow::Result<Vec<LinemapBundle>> {
     let mut found = Vec::new();
     for path in paths {
+        scan::check_root_statable(path)?;
         if path.is_file() {
             if is_linemap_json(path) || extra.matches_path(path) {
                 if let Some(bundle) = bundle_from_json(path) {
@@ -49,9 +50,11 @@ pub fn discover(paths: &[PathBuf], extra: &ExtraSuffixes) -> Vec<LinemapBundle> 
         if !path.is_dir() {
             continue;
         }
-        for entry in WalkDir::new(path).into_iter().filter_map(|e| e.ok()) {
-            let p = entry.path();
-            if p.is_file() && (is_linemap_json(p) || extra.matches_path(p)) {
+        let entries = scan::files(path, OnError::Warn, Links::Read)
+            .map_err(|e| scan::unreadable_root(path, &e))?;
+        for e in entries.flatten() {
+            let p = e.path();
+            if is_linemap_json(p) || extra.matches_path(p) {
                 if let Some(bundle) = bundle_from_json(p) {
                     found.push(bundle);
                 }
@@ -60,7 +63,7 @@ pub fn discover(paths: &[PathBuf], extra: &ExtraSuffixes) -> Vec<LinemapBundle> 
     }
     found.sort_by(|a, b| a.json_path.cmp(&b.json_path));
     found.dedup_by(|a, b| a.json_path == b.json_path);
-    found
+    Ok(found)
 }
 
 fn is_linemap_json(path: &Path) -> bool {
@@ -268,15 +271,7 @@ pub fn manifest_json(uuids: &[String], target: Option<&str>, items: &[&str]) -> 
 /// Require that at least one bundle was found.
 pub fn require_bundles(paths: &[PathBuf], bundles: &[LinemapBundle]) -> anyhow::Result<()> {
     if bundles.is_empty() {
-        return Err(input_not_found(format!(
-            "no {} found under: {}",
-            LINE_NUMBER_MAPPINGS,
-            paths
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )));
+        return Err(scan::nothing_found(LINE_NUMBER_MAPPINGS, paths, ""));
     }
     Ok(())
 }
@@ -311,7 +306,7 @@ mod tests {
     fn discovers_json_and_siblings() {
         let root =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/il2cpp-linemap/android");
-        let found = discover(&[root], &ExtraSuffixes::default());
+        let found = discover(&[root], &ExtraSuffixes::default()).unwrap();
         assert_eq!(found.len(), 1);
         assert!(found[0].method_map.is_some());
         assert!(found[0].file_root.is_some());
@@ -328,11 +323,13 @@ mod tests {
         let root = tmp.path().to_path_buf();
 
         assert!(
-            discover(std::slice::from_ref(&root), &ExtraSuffixes::default()).is_empty(),
+            discover(std::slice::from_ref(&root), &ExtraSuffixes::default())
+                .unwrap()
+                .is_empty(),
             "without the suffix the renamed JSON is not a linemap"
         );
         let extra = ExtraSuffixes::parse(&[".linemap.json".to_string()]).unwrap();
-        let found = discover(&[root], &extra);
+        let found = discover(&[root], &extra).unwrap();
         assert_eq!(found.len(), 1);
         assert!(found[0].json_path.ends_with("Game.linemap.json"));
         assert!(found[0].method_map.is_some(), "siblings resolve next to it");

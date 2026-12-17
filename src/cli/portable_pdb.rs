@@ -20,12 +20,11 @@ use std::fs;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
-use walkdir::WalkDir;
-
 use crate::compress::{self, Strategy, ZipEntry};
 use crate::error::{input_invalid, input_not_found, Error};
 use crate::symbols::dotnet::{self, Assembly, Metadata};
 use crate::symbols::dotnet_bmf::{self, Pairing};
+use crate::symbols::scan::{self, Links, OnError};
 use crate::symbols::{elf, mapped};
 use crate::upload::http::{self, RetryPolicy};
 use crate::upload::presigned;
@@ -76,7 +75,8 @@ fn sibling_pdb(dll: &Path) -> Option<PathBuf> {
 
 /// Find the assemblies (with their pdbs) under `paths`.
 ///
-/// A directory is walked recursively without following symlinks; a dll with no pdb beside it is
+/// A directory is walked recursively (symlinks are not followed: a directory link is not
+/// descended and a file link is skipped); a dll with no pdb beside it is
 /// skipped (Unity's own `UnityEngine.*` and the BCL ship no pdb), and so is a file that is not a
 /// .NET assembly. A path NAMING a file is stricter: it must have its pdb.
 pub fn discover(paths: &[PathBuf], shipped_dir: Option<&Path>) -> anyhow::Result<Vec<Pair>> {
@@ -91,10 +91,14 @@ pub fn discover(paths: &[PathBuf], shipped_dir: Option<&Path>) -> anyhow::Result
     };
     for path in paths {
         if path.is_dir() {
-            for entry in WalkDir::new(path).follow_links(false).sort_by_file_name() {
+            // Fail on ANY unreadable entry: a skipped subtree would silently drop assemblies from
+            // the batch, and the build would go green with their line numbers missing.
+            let entries = scan::files(path, OnError::Fail, Links::Skip)
+                .map_err(|e| input_not_found(format!("cannot read {}: {e}", path.display())))?;
+            for entry in entries {
                 let entry = entry
                     .map_err(|e| input_not_found(format!("cannot read {}: {e}", path.display())))?;
-                if entry.file_type().is_file() && is_dll(entry.path()) {
+                if is_dll(entry.path()) {
                     match sibling_pdb(entry.path()) {
                         Some(pdb) => add(&mut found, entry.path().to_path_buf(), pdb),
                         None => tracing::debug!(
@@ -141,14 +145,11 @@ pub fn discover(paths: &[PathBuf], shipped_dir: Option<&Path>) -> anyhow::Result
         }
     }
     if found.is_empty() {
-        return Err(input_not_found(format!(
-            "no .NET assemblies with a .pdb found under: {}",
-            paths
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )));
+        return Err(scan::nothing_found(
+            ".NET assemblies with a .pdb",
+            paths,
+            "",
+        ));
     }
     if let Some(dir) = shipped_dir {
         if !dir.is_dir() {
