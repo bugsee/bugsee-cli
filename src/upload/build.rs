@@ -619,7 +619,8 @@ pub(crate) fn in_band_rejection(
         !(e.is_null()
             || e.as_bool() == Some(false)
             || e.as_str() == Some("")
-            || e.as_object().is_some_and(|o| o.is_empty()))
+            || e.as_object().is_some_and(|o| o.is_empty())
+            || e.as_array().is_some_and(|a| a.is_empty()))
     };
     let err = value
         .get("error")

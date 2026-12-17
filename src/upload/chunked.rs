@@ -702,7 +702,13 @@ mod tests {
     async fn submit_reports_registration_per_answer() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        let cases: [(ResponseTemplate, Option<&str>); 8] = [
+        let cases: [(ResponseTemplate, Option<&str>); 9] = [
+            (
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"ok": true, "result": {"error": {"type": "X"}}}),
+                ),
+                Some(""),
+            ),
             (
                 ResponseTemplate::new(200).set_body_json(
                     serde_json::json!({"ok": false, "error": {"type": "ApplicationNotFoundError"}}),

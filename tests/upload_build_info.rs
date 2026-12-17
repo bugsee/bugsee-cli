@@ -726,6 +726,7 @@ async fn an_in_band_rejection_registers_nothing_on_either_transport() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(stderr.contains(needle), "{label}: {stderr}");
             assert!(!stderr.contains("zzzzzzzzzz"), "{label}: leaked: {stderr}");
+            assert!(!stderr.contains("TKN"), "{label}: token leaked: {stderr}");
         }
     }
 }
