@@ -64,9 +64,9 @@ Exit codes:
   30  with --fail-on-error: server error (non-2xx, an error body or a malformed answer)
   31  with --fail-on-error: network failure after retries
 
-The HTTP stack honours HTTP_PROXY / HTTPS_PROXY / NO_PROXY, trusts the OS
-certificate store (or, when set, the PEM roots in SSL_CERT_FILE / SSL_CERT_DIR
-INSTEAD of it) and retries 408,
+The HTTP stack honours HTTP_PROXY / HTTPS_PROXY / NO_PROXY, trusts the bundled roots
+plus the OS certificate store (replaced by the PEM roots in SSL_CERT_FILE /
+SSL_CERT_DIR when those yield a certificate) and retries 408,
 429, 5xx and transport errors. At most 2 attempts are made; with
 30 s connect and 120 s request timeouts a hung host can hold the command for up to
 ~4 minutes before it reports `baseline_unavailable`.";
@@ -100,9 +100,9 @@ Exit codes:
   30  with --fail-on-error: server error (non-2xx, an error body or a malformed answer)
   31  with --fail-on-error: network failure after retries
 
-The HTTP stack honours HTTP_PROXY / HTTPS_PROXY / NO_PROXY, trusts the OS
-certificate store (or, when set, the PEM roots in SSL_CERT_FILE / SSL_CERT_DIR
-INSTEAD of it) and retries 408,
+The HTTP stack honours HTTP_PROXY / HTTPS_PROXY / NO_PROXY, trusts the bundled roots
+plus the OS certificate store (replaced by the PEM roots in SSL_CERT_FILE /
+SSL_CERT_DIR when those yield a certificate) and retries 408,
 429, 5xx and transport errors. At most 2 attempts are made; with
 30 s connect and 120 s request timeouts a hung host can hold the command for up to
 ~4 minutes before it reports `baseline_unavailable`.";

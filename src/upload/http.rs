@@ -218,9 +218,8 @@ where
 const TRANSPORT_CHAIN_MAX: usize = 400;
 
 /// What the user can do about an untrusted server certificate; appended only to TLS-looking errors.
-const TLS_HINT: &str = "hint: the server's TLS certificate was not trusted; its CA must be in the \
-OS trust store or in a PEM bundle named by SSL_CERT_FILE / SSL_CERT_DIR (when those are set \
-they are used INSTEAD of the OS store)";
+const TLS_HINT: &str = "hint: the server's certificate was issued by a CA this machine does not \
+trust; add that CA to the OS trust store, or to a PEM bundle named by SSL_CERT_FILE / SSL_CERT_DIR";
 
 /// Render a transport error for an error line or retry warning: reqwest's own text (URL stripped)
 /// followed by its `source()` chain, which is where the cause lives (`invalid peer certificate:
@@ -246,9 +245,9 @@ fn render_chain(top: String, mut src: Option<&(dyn std::error::Error + 'static)>
     }
     let chain = super::redact::body_preview(&chain, TRANSPORT_CHAIN_MAX, &[]);
     let lower = chain.to_ascii_lowercase();
-    let tls_untrusted = lower.contains("certificate")
-        || lower.contains("unknownissuer")
-        || lower.contains("unknown issuer");
+    // Only an unknown issuer: an expired certificate, a name mismatch or a handshake alert are not
+    // fixed by trusting another CA, and a hint that sends the user there would mislead.
+    let tls_untrusted = lower.contains("unknownissuer") || lower.contains("unknown issuer");
     let mut out = format!("{top}{chain}");
     if tls_untrusted {
         out.push_str(" (");
@@ -550,9 +549,17 @@ mod tests {
         let out = render_chain("error sending request".into(), Some(&cert));
         assert!(out.contains("UnknownIssuer"), "{out}");
         assert!(out.contains("SSL_CERT_FILE"), "{out}");
-        let refused = Link("Connection refused".into(), None);
-        let out = render_chain("error sending request".into(), Some(&refused));
-        assert!(!out.contains("SSL_CERT_FILE"), "{out}");
+        for other in [
+            "Connection refused",
+            "invalid peer certificate: Expired",
+            "invalid peer certificate: NotValidForName",
+            "received fatal alert: BadCertificate",
+        ] {
+            let l = Link(other.into(), None);
+            let out = render_chain("error sending request".into(), Some(&l));
+            assert!(!out.contains("SSL_CERT_FILE"), "{out}");
+            assert!(out.contains(other), "{out}");
+        }
     }
 
     async fn put_streamed(

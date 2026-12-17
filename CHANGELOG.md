@@ -27,8 +27,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   message. A 2xx with an unusable body now answers the same on both paths: `build_registered:true`.
 =======
 - **TLS trust failures name their cause (#145).** A server certificate from an untrusted CA used to end
-  as `upload failed: ...: error sending request`. A transport error now appends its `source()` chain
-  (`invalid peer certificate: UnknownIssuer`), redacted like every server-derived text, and a certificate
+  as `upload failed: ...: error sending request`. A failed request (send-time transport error) now appends its `source()` chain
+  (`invalid peer certificate: UnknownIssuer`), redacted like every server-derived text, and an unknown-issuer
   failure adds a hint about the OS store and `SSL_CERT_FILE` / `SSL_CERT_DIR` (now in `--help`). Exit
   codes are unchanged (31).
 >>>>>>> 0f9458e (feat(http): append the redacted source chain and a SSL_CERT_FILE hint to TLS/transport errors (#145))
