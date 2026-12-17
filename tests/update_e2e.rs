@@ -605,3 +605,16 @@ async fn update_on_windows_leaves_a_runnable_binary_that_updates_again_and_no_li
         "the helper left the old binary behind after every one of 3 updates: it is not deleting"
     );
 }
+
+/// A request that never gets an answer exits 1 (structural), the same as a 404 does. Pinned because
+/// the transport error text grew a cause chain and must not have drifted into the 31 range.
+#[test]
+fn an_unreachable_update_host_exits_1() {
+    assert_cmd::Command::cargo_bin("bugsee-cli")
+        .unwrap()
+        .env("BUGSEE_CLI_UPDATE_BASE_URL", "http://127.0.0.1:1")
+        .arg("update")
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("update download:"));
+}

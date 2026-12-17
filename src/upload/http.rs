@@ -219,7 +219,8 @@ const TRANSPORT_CHAIN_MAX: usize = 400;
 
 /// What the user can do about an untrusted server certificate; appended only to TLS-looking errors.
 const TLS_HINT: &str = "hint: the server's certificate was issued by a CA this machine does not \
-trust; add that CA to the OS trust store, or to a PEM bundle named by SSL_CERT_FILE / SSL_CERT_DIR";
+trust; add that CA to the PEM bundle named by SSL_CERT_FILE / SSL_CERT_DIR if either is set \
+(it replaces the OS store), otherwise to the OS trust store";
 
 /// Render a transport error for an error line or retry warning: reqwest's own text (URL stripped)
 /// followed by its `source()` chain, which is where the cause lives (`invalid peer certificate:
@@ -523,7 +524,10 @@ mod tests {
             "AKIAIOSFODNN7",
             "\u{1b}",
         ] {
-            assert!(!out.contains(secret), "{secret} leaked: {out}");
+            assert!(
+                !out.contains(secret),
+                "a secret survived into the rendered chain"
+            );
         }
         assert!(!out.contains('\n'));
         assert!(

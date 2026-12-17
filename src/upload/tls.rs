@@ -356,7 +356,10 @@ mod tests {
         assert!(shown.contains("SSL_CERT_FILE"), "{shown}");
         assert!(shown.contains("SSL_CERT_DIR"), "{shown}");
         for secret in ["k3ytoken", "sigsig", "X-Amz", "/v2/apps"] {
-            assert!(!shown.contains(secret), "{secret} leaked: {shown}");
+            assert!(
+                !shown.contains(secret),
+                "a secret survived into the error text"
+            );
         }
     }
 

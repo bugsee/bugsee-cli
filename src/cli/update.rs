@@ -520,13 +520,14 @@ fn write_last_check(now: u64) {
 }
 
 /// GET with the transport error rendered through `describe_transport_error` (cause chain and the
-/// trust hint); the exit code is the same one `Error::Http` mapped to.
+/// trust hint). Deliberately a bare `anyhow` error, not `Error::UploadTransport`: `update` has always
+/// exited 1 for a failed request (and for an `error_for_status` failure), and that must not change.
 async fn send_get(client: &reqwest::Client, url: &str) -> anyhow::Result<reqwest::Response> {
     let resp = client.get(url).send().await.map_err(|e| {
-        crate::error::Error::UploadTransport(format!(
+        anyhow::anyhow!(
             "update download: {}",
             crate::upload::http::describe_transport_error(e)
-        ))
+        )
     })?;
     Ok(resp.error_for_status()?)
 }
