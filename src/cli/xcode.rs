@@ -94,8 +94,8 @@ Artefact upload (size analysis):
 
 Size-check build gate (deliberately fails the build; only with --force-foreground):
   BUGSEE_SIZE_CHECK_ENABLED             Enable the in-build size-growth check [default: off].
-  BUGSEE_SIZE_CHECK_WARNING_PCT         Warn if the .ipa grew >= this percent vs the previous build.
-  BUGSEE_SIZE_CHECK_FAIL_PCT            Fail (exit 40) if it grew >= this percent.
+  BUGSEE_SIZE_CHECK_WARNING_PCT         Warn if the .ipa grew >= this percent vs the previous build (a value below 1e-12 is ignored).
+  BUGSEE_SIZE_CHECK_FAIL_PCT            Fail (exit 40) if it grew >= this percent (a value below 1e-12 is ignored).
   BUGSEE_SIZE_CHECK_WARNING_BYTES       Warn if it grew >= this many bytes.
   BUGSEE_SIZE_CHECK_FAIL_BYTES          Fail (exit 40) if it grew >= this many bytes.
 
@@ -237,6 +237,20 @@ pub enum XcodeCommand {
     },
 }
 
+/// Clap value parser for the percent flags: a number, where a positive
+/// value below the gate's resolution is refused rather than silently firing on
+/// any growth.
+fn parse_pct(s: &str) -> Result<f64, String> {
+    let v: f64 = s.trim().parse().map_err(|e| format!("{e}"))?;
+    // A non-finite value is left for the env resolver to ignore, as before: refusing
+    // it here would fail argument parsing (exit 2, fallback-eligible) before a valid
+    // byte threshold could be evaluated.
+    if crate::cli::size_check::is_sub_resolution_pct(s) {
+        return Err("must be 0 (disabled) or at least 1e-12 percent (a positive value below it would fire on any growth)".into());
+    }
+    Ok(v)
+}
+
 /// CLI alternatives to the `BUGSEE_*` post-action knobs. Every toggle has an
 /// `--enable-<x>` / `--disable-<x>` pair; the numeric size-check thresholds are
 /// plain value flags. A flag passed on the command line overrides the matching
@@ -320,11 +334,19 @@ pub struct PostActionOverrides {
     #[arg(long = "disable-size-check", overrides_with = "enable_size_check")]
     disable_size_check: bool,
 
-    /// Warn if the .ipa grew >= this percent vs the previous build (overrides BUGSEE_SIZE_CHECK_WARNING_PCT).
-    #[arg(long = "size-check-warning-pct", value_name = "PCT")]
+    /// Warn if the .ipa grew >= this percent vs the previous build (0 disables; a positive value below 1e-12 is rejected) (overrides BUGSEE_SIZE_CHECK_WARNING_PCT).
+    #[arg(
+        long = "size-check-warning-pct",
+        value_name = "PCT",
+        value_parser = parse_pct,
+    )]
     size_check_warning_pct: Option<f64>,
-    /// Fail (exit 40) if the .ipa grew >= this percent (overrides BUGSEE_SIZE_CHECK_FAIL_PCT).
-    #[arg(long = "size-check-fail-pct", value_name = "PCT")]
+    /// Fail (exit 40) if the .ipa grew >= this percent (0 disables; a positive value below 1e-12 is rejected) (overrides BUGSEE_SIZE_CHECK_FAIL_PCT).
+    #[arg(
+        long = "size-check-fail-pct",
+        value_name = "PCT",
+        value_parser = parse_pct,
+    )]
     size_check_fail_pct: Option<f64>,
     /// Warn if the .ipa grew >= this many bytes (overrides BUGSEE_SIZE_CHECK_WARNING_BYTES).
     #[arg(long = "size-check-warning-bytes", value_name = "BYTES")]
@@ -1721,6 +1743,57 @@ mod tests {
     }
 
     // ── CLI override flags ─────────────────────────────────────────
+
+    #[test]
+    fn non_finite_pct_flag_disables_only_that_threshold_and_beats_the_env() {
+        for v in ["inf", "NaN"] {
+            let o = parse_overrides(&[
+                "--size-check-fail-pct",
+                v,
+                "--size-check-fail-bytes",
+                "1000",
+            ]);
+            let mut env = env_of(&[("BUGSEE_SIZE_CHECK_FAIL_PCT", "10")]);
+            apply_overrides(&mut env, &o);
+            let t = crate::cli::size_check::resolve_thresholds(&env);
+            assert_eq!(t.fail_pct, None, "{v}");
+            assert_eq!(t.fail_bytes, Some(1000), "{v}");
+        }
+    }
+
+    #[test]
+    fn parse_pct_rejects_sub_resolution_values() {
+        assert!(parse_pct("1e-13").is_err());
+        assert!(parse_pct("1e-999").is_err());
+        assert_eq!(parse_pct("0e-999"), Ok(0.0));
+        assert!(parse_pct("inf").is_ok());
+        assert_eq!(parse_pct("0"), Ok(0.0));
+        assert_eq!(parse_pct("1e-12"), Ok(1e-12));
+        assert_eq!(parse_pct("12.5"), Ok(12.5));
+    }
+
+    #[test]
+    fn sub_resolution_pct_flags_are_a_clap_error_and_non_finite_still_parses() {
+        use clap::Parser;
+        for flag in ["--size-check-fail-pct", "--size-check-warning-pct"] {
+            for v in ["1e-13", "1e-999"] {
+                let r = crate::cli::Cli::try_parse_from([
+                    "bugsee-cli",
+                    "xcode",
+                    "post-action",
+                    flag,
+                    v,
+                ]);
+                let e = r.expect_err(&format!("{flag} {v}"));
+                assert_eq!(e.kind(), clap::error::ErrorKind::ValueValidation);
+            }
+            // Positive controls: the minimum, zeros and non-finite values parse.
+            for v in ["1e-12", "0", "0e-999", "inf", "NaN"] {
+                crate::cli::Cli::try_parse_from(["bugsee-cli", "xcode", "post-action", flag, v])
+                    .unwrap_or_else(|e| panic!("{flag} {v}: {e}"));
+            }
+        }
+    }
 
     /// Parse a `bugsee-cli xcode post-action <extra...>` invocation through the
     /// real top-level `Cli` and return its `PostActionOverrides`. Exercises the

@@ -191,6 +191,18 @@ fn size_check_pct_threshold_rejects_non_numeric_value() {
 }
 
 #[test]
+fn size_check_pct_threshold_rejects_sub_resolution_values() {
+    for v in ["1e-13", "1e-999"] {
+        cli()
+            .args(["xcode", "post-action", "--size-check-fail-pct", v])
+            .assert()
+            .failure()
+            .code(2)
+            .stderr(contains("invalid value"));
+    }
+}
+
+#[test]
 fn size_check_byte_threshold_rejects_negative_value() {
     // The stringly-typed env path treats `<= 0` as "disable"; on the CLI a
     // hyphen-led numeric value is a hard parse error instead.
