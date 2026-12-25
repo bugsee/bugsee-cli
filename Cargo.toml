@@ -171,7 +171,7 @@ hex = "0.4"
 memmap2 = "0.9"
 
 # File discovery
-walkdir = "2"
+walkdir = "3"
 globset = "0.4"
 
 # Errors + diagnostics
